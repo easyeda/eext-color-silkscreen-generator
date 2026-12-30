@@ -16,6 +16,8 @@
  * For more development details, please visit:
  * https://prodocs.easyeda.com/en/api/guide/
  */
+import extensionConfig from '../extension.json' with { type: 'json' };
+
 export function activate(_status?: 'onStartupFinished', _arg?: string): void {}
 
 export async function openGenerator(): Promise<void> {
@@ -29,7 +31,7 @@ export async function openGenerator(): Promise<void> {
 
 export function about(): void {
 	eda.sys_Dialog.showInformationMessage(
-		'AI 彩色丝印生成器 v0.1.29\n真实圆角板框 + 旋转 BBOX + 本地 ONNX + 云端模型。',
+		`AI 彩色丝印生成器 v${extensionConfig.version}\n顶层丝印仅避让顶层器件。支持在浏览器中运行 SD 1.5 和 FLUX.2，也可调用云端模型。`,
 		'关于',
 	);
 }

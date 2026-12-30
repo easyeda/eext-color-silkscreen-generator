@@ -14,6 +14,8 @@
 /iframe/local-core.mjs
 /iframe/local-worker.bundle.txt
 /iframe/app.mjs
+/iframe/flux.mjs
+/iframe/pcb-geometry.mjs
 /iframe/settings.mjs
 /iframe/cloud-image.mjs
 /iframe/circuit-art.mjs

@@ -26,27 +26,34 @@
 					<label>目标走线数量<input id="circuitDensity" type="number" min="40" max="220" /></label>
 					<label>线宽<input id="circuitLineWidth" type="number" min="0.7" max="4" step="0.1" /></label>
 					<label>器件留白间距<input id="circuitClearance" type="number" min="0" max="20" step="1" /></label>
-					<p class="hint">尺寸以板宽 1000 的 SVG 单位计。白底会一同写回，器件 BBOX 内透明。</p>
+					<p class="hint">尺寸以板宽 1000 的 SVG 单位计。白底会一同写回，写回时避开焊盘、孔槽和顶层器件。</p>
 				</section>
 				<div id="engineSelector" class="segmented"><button id="localEngineBtn" class="active">本地 ONNX</button><button id="cloudEngineBtn">云端模型</button></div>
 				<section id="localSettings">
-					<label>模型源<select id="localModelSource"><option value="remote">Hugging Face / 镜像缓存</option><option value="imported">已导入模型</option></select></label>
+					<label>模型源<select id="localModelSource"><option value="remote">预设模型 / 自定义链接</option><option value="imported">已导入模型</option></select></label>
 					<div id="remoteModelSettings">
-						<label>生图模型<select id="localModelPreset"><option value="inpainting">SD 2 Inpainting（BBOX 留白）</option><option value="standard">SD 1.5（普通生图）</option><option value="custom">自定义链接</option></select></label>
+						<label>生图模型<select id="localModelPreset"><option value="inpainting">SD 1.5 Inpainting（PCB 布局）</option><option value="standard">SD 1.5（普通生图）</option><option value="flux">FLUX.2 Klein 4B（PCB 丝印专属）</option><option value="custom">自定义链接</option></select></label>
 						<label id="customModelLabel" hidden>模型链接<input id="customModelUrl" type="url" placeholder="Hugging Face 模型仓库或 manifest.json URL" /><span class="hint">支持兼容的 512px FP32 Diffusers ONNX 模型目录。</span></label>
-						<label>模型镜像<select id="mirrorPreset"><option value="huggingface">Hugging Face</option><option value="hf-mirror">hf-mirror.com</option><option value="custom">自定义地址</option></select></label>
+						<label id="mirrorLabel">模型镜像<select id="mirrorPreset"><option value="huggingface">Hugging Face</option><option value="hf-mirror">hf-mirror.com</option><option value="custom">自定义地址</option></select></label>
 						<label id="customMirrorLabel" hidden>自定义镜像地址<input id="modelMirror" type="url" spellcheck="false" /></label>
 						<button id="downloadModelBtn">下载/校验模型</button>
 					</div>
 					<div id="importedModelSettings" hidden>
 						<div class="row"><label>已导入模型<select id="importedModel"></select></label><button id="deleteModelBtn">删除</button></div>
 						<label class="file-button">导入本地模型目录<input id="importModelInput" type="file" webkitdirectory multiple /></label>
-						<p class="hint">选择完整 ONNX Diffusers 目录，支持普通生图和 Inpainting。</p>
+						<p class="hint">选择完整的 SD 1.5 Diffusers ONNX 或 FLUX.2 Klein 4B 丝印模型目录。</p>
 					</div>
-					<label>运行后端<select id="localBackend"><option value="auto">自动：WebGPU → WASM</option><option value="webgpu">WebGPU</option><option value="wasm">WASM / CPU（实验，最多 8 步）</option></select><span class="hint">CPU 可运行，但完整 FP32 模型通常需要数分钟并接近浏览器内存上限。</span></label>
+					<div id="fluxSettings" hidden>
+						<p class="hint">根据板框、焊盘、孔槽和顶层器件位置构图。支持中文提示，固定 4 步。</p>
+						<p class="hint">模型占用约 14 GB 浏览器缓存。生成时请预留足够内存。</p>
+					</div>
+					<label id="localBackendLabel">运行后端<select id="localBackend"><option value="auto">自动：WebGPU → WASM</option><option value="webgpu">WebGPU</option><option value="wasm">WASM / CPU</option></select><span class="hint">CPU 生成较慢。SD 在 CPU 上最多运行 8 步。</span></label>
 					<div class="row"><label>Seed<input id="localSeed" type="number" min="0" max="4294967295" /></label><button id="randomSeedBtn">随机</button></div>
-					<div class="row"><label>步数<input id="localSteps" type="number" min="1" max="30" /></label><label>引导强度<input id="localGuidance" type="number" min="1" max="15" step="0.5" /></label></div>
-					<label id="avoidKeepoutsLabel" class="check"><input id="avoidKeepouts" type="checkbox" checked /> Inpainting 器件 BBOX 留白</label>
+					<div class="row" id="diffusionSettings"><label>步数<input id="localSteps" type="number" min="1" max="30" /></label><label>引导强度<input id="localGuidance" type="number" min="1" max="15" step="0.5" /></label></div>
+					<div id="avoidKeepoutsLabel">
+						<label class="check"><input id="avoidKeepouts" type="checkbox" checked /> 按 PCB 布局生成</label>
+						<p class="hint">根据板框、焊盘、孔槽和顶层器件位置构图。关闭后仍会裁去板外区域、焊盘和孔槽。</p>
+					</div>
 					<progress id="modelProgress" value="0" max="1"></progress><p id="modelStatus" class="hint">正在检查模型缓存…</p>
 				</section>
 				<section id="cloudSettings" hidden>
@@ -75,12 +82,12 @@
 					<label>整体透明度<input id="rasterOpacity" type="range" min="0" max="1" step="0.05" /></label>
 					<button id="reprocessBtn" disabled>重新处理</button>
 				</section>
-				<label id="themePromptLabel">主题提示（本地模型建议英文）<textarea id="themePrompt" rows="5">ocean life theme, a clear large manta ray silhouette, organic flowing ribbons, a few plankton dots of varied sizes, bold flat poster illustration</textarea></label>
+				<label id="themePromptLabel">主题提示（SD 建议英文）<textarea id="themePrompt" rows="5">ocean life theme, a clear large manta ray silhouette, organic flowing ribbons, a few plankton dots of varied sizes, bold flat poster illustration</textarea></label>
 				<button id="saveConfigBtn">保存配置</button>
-				<p class="hint">本地模式不会上传 PCB 数据；只有明确切到云端后才会发起 API 请求。</p>
+				<p class="hint">本地生成时 PCB 数据留在本机。云端模式会将生成所需的信息发送至配置的 API。</p>
 				<h2>预览</h2>
-				<label class="check"><input id="showComponents" type="checkbox" checked /> 器件 BBOX</label>
-				<label class="check"><input id="showKeepouts" type="checkbox" checked /> 禁绘区</label>
+				<label class="check"><input id="showComponents" type="checkbox" checked /> 顶层器件位置</label>
+				<label class="check"><input id="showKeepouts" type="checkbox" checked /> 焊盘、孔槽与器件禁绘区</label>
 				<label class="check"><input id="showOriginal" type="checkbox" /> 裁剪前图案</label>
 				<label id="rasterViewLabel" class="check"><select id="rasterView"><option value="processed">制造裁剪图</option><option value="raw">原始模型图</option></select></label>
 				<label class="check"><input id="showConflicts" type="checkbox" checked /> 冲突提示</label>

@@ -1,6 +1,8 @@
 import { AutoTokenizer, env } from '@huggingface/transformers';
 import { createSHA256 } from 'hash-wasm';
 import * as ort from 'onnxruntime-web/all';
+import { runFlux } from './flux-runtime';
+import type { FluxInput } from './flux-runtime';
 import type { LocalModelManifest } from './local-core';
 import { isInpainting } from './model-sources';
 import { createClipTokenizerJson, createGenerationLatents, createPndmSchedule, createTimestepTensorInput, decodeVaeTensor, DEFAULT_MODEL_MANIFEST, extractVaeEncoderLatents, mixClassifierFreeGuidance, packInpaintingInput, prepareInpaintingCondition, pndmStep, validateManifest } from './local-core';
@@ -34,7 +36,7 @@ async function selectSource(value: SourceConfig): Promise<void> {
 	}
 }
 
-function base64Bytes(value: string): Uint8Array {
+function base64Bytes(value: string): Uint8Array<ArrayBuffer> {
 	const binary = atob(value);
 	const bytes = new Uint8Array(binary.length);
 	for (let index = 0; index < binary.length; index++) bytes[index] = binary.charCodeAt(index);
@@ -79,28 +81,41 @@ async function downloadFile(file: { path: string; size: number; sha256: string }
 	}
 	const response = await fetch(remoteUrl(file.path), { cache: 'no-store' });
 	if (!response.ok || !response.body) throw new Error(`下载失败 ${response.status}: ${file.path}`);
-	const [cacheStream, hashStream] = response.body.tee();
-	const headers = new Headers(response.headers);
-	headers.set('content-length', String(file.size));
-	headers.set('x-sha256', file.sha256);
-	const putPromise = cache.put(request, new Response(cacheStream, { status: 200, headers }));
+	const headers = { 'content-length': String(file.size), 'x-sha256': file.sha256 };
 	const hasher = await createSHA256();
-	const reader = hashStream.getReader();
 	let loaded = 0;
 	const started = performance.now();
-	while (true) {
-		if (cancelled) throw new DOMException('已取消', 'AbortError');
-		const result = await reader.read();
-		if (result.done) break;
-		hasher.update(result.value);
-		loaded += result.value.byteLength;
-		post('progress', { phase: 'download', file: file.path, index, totalFiles, loaded, total: file.size, speed: loaded / Math.max(0.001, (performance.now() - started) / 1000), cached: false });
+	let lastUpdate = started;
+	let invalid = false;
+	// Validate before the cache commits the response. A tee can buffer an
+	// entire shard if disk writes fall behind the hash reader.
+	const checked = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+		transform(chunk, controller) {
+			hasher.update(chunk);
+			loaded += chunk.byteLength;
+			if (loaded > file.size) {
+				invalid = true;
+				throw new Error('模型文件过大');
+			}
+			const now = performance.now();
+			if (now - lastUpdate >= 120 || loaded === file.size) {
+				post('progress', { phase: 'download', file: file.path, index, totalFiles, loaded, total: file.size, speed: loaded / Math.max(0.001, (now - started) / 1000), cached: false });
+				lastUpdate = now;
+			}
+			controller.enqueue(chunk);
+		},
+		flush() {
+			invalid = loaded !== file.size || hasher.digest() !== file.sha256;
+			if (invalid) throw new Error('模型文件校验失败');
+		},
+	}));
+	try {
+		await cache.put(request, new Response(checked, { headers }));
 	}
-	await putPromise;
-	const digest = hasher.digest();
-	if (loaded !== file.size || digest !== file.sha256) {
-		await cache.delete(request);
-		throw new Error(`模型校验失败: ${file.path}`);
+	catch (error) {
+		if (invalid) throw new Error('模型校验失败: ' + file.path);
+		if ((error as Error).name === 'QuotaExceededError') throw new Error('浏览器缓存空间不足，请释放磁盘空间后重试，已校验的文件将保留');
+		throw error;
 	}
 }
 
@@ -113,12 +128,10 @@ async function ensureDownloaded(): Promise<void> {
 		const response = await cache.match(cacheRequest(file.path));
 		if (!response || Number(response.headers.get('content-length')) !== file.size || response.headers.get('x-sha256') !== file.sha256) missingBytes += file.size;
 	}
-	const required = Math.ceil(missingBytes * 1.25);
-	if (estimate?.quota !== undefined && estimate.usage !== undefined && estimate.quota - estimate.usage < required) {
-		throw new Error(`缓存空间不足，需要至少 ${(required / 1024 ** 3).toFixed(1)} GB 可用空间`);
-	}
+	// Chromium may report a rounded quota of current usage + 10 GiB.
+	// Treat it as advisory, and handle actual write failures per file.
 	const remainingBytes = estimate?.quota !== undefined && estimate.usage !== undefined ? estimate.quota - estimate.usage : undefined;
-	post('progress', { phase: 'storage', message: remainingBytes === undefined ? '无法读取浏览器缓存余量' : `缓存可用空间 ${(remainingBytes / 1024 ** 3).toFixed(1)} GB`, remainingBytes });
+	post('progress', { phase: 'storage', message: `待下载 ${(missingBytes / 1e9).toFixed(1)} GB`, remainingBytes });
 	for (let index = 0; index < modelManifest.files.length; index++) {
 		await downloadFile(modelManifest.files[index], index + 1, modelManifest.files.length);
 	}
@@ -331,6 +344,21 @@ async function release(): Promise<void> {
 	ortModuleUrl = undefined; ortWasmUrl = undefined;
 }
 
+async function fluxBackend(requested: string): Promise<'wasm' | 'webgpu'> {
+	if (requested === 'wasm') return 'wasm';
+	// single_blocks.*.linear1 expands a [27648, 3072] matrix to FP32.
+	const largestBuffer = 27648 * 3072 * Float32Array.BYTES_PER_ELEMENT;
+	const adapter = await navigator.gpu?.requestAdapter().catch(() => null);
+	if (adapter && !adapter.info?.isFallbackAdapter && adapter.features.has('shader-f16')
+		&& adapter.limits.maxBufferSize >= largestBuffer && adapter.limits.maxStorageBufferBindingSize >= largestBuffer) {
+		ort.env.webgpu.adapter = adapter;
+		return 'webgpu';
+	}
+	if (requested === 'webgpu') throw new Error('FLUX.2 需要支持 FP16 和至少 324 MiB 存储缓冲区的 WebGPU 设备，请选择 WASM / CPU');
+	post('progress', { phase: 'fallback', message: '当前设备不满足 FLUX.2 WebGPU 要求，使用 WASM / CPU…' });
+	return 'wasm';
+}
+
 globalThis.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 	const { type, payload = {} } = event.data;
 	try {
@@ -338,6 +366,7 @@ globalThis.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 		if (type === 'release') { await release(); post('ready', { released: true }); return; }
 		cancelled = false;
 		if (type === 'download') {
+			currentPhase = '下载并校验模型';
 			await selectSource(payload.source as SourceConfig);
 			await ensureDownloaded();
 			post('ready', { downloaded: true });
@@ -346,10 +375,15 @@ globalThis.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 		if (type === 'init') {
 			currentPhase = '初始化 ONNX Runtime';
 			await selectSource(payload.source as SourceConfig);
-			backend = payload.backend === 'wasm' || !(globalThis.navigator as any).gpu ? 'wasm' : 'webgpu';
-			ort.env.wasm.numThreads = Math.max(1, Math.min(8, navigator.hardwareConcurrency || 4));
+			ort.env.wasm.numThreads = globalThis.crossOriginIsolated ? Math.max(1, Math.min(8, navigator.hardwareConcurrency || 4)) : 1;
 			ort.env.wasm.simd = true;
 			setupOrtRuntimeAssets();
+			if (modelManifest.pipeline === 'flux') {
+				backend = await fluxBackend(payload.backend);
+				post('ready', { backend });
+				return;
+			}
+			backend = payload.backend === 'wasm' || !navigator.gpu ? 'wasm' : 'webgpu';
 			await setupTokenizer();
 			if (payload.validateSession) {
 				post('progress', { phase: 'validate', message: '初始化文本编码器 session…' });
@@ -361,6 +395,14 @@ globalThis.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 			}
 			post('ready', { backend });
 			return;
+		}
+		if (type === 'flux') {
+			if (modelManifest.pipeline !== 'flux') throw new Error('请选择 FLUX.2 丝印模型');
+			const result = await runFlux(payload as FluxInput, cachedResponse, backend, (message, loaded, total) => {
+				currentPhase = message;
+				post('progress', { phase: 'load', message, loaded, total });
+			});
+			post('result', { ...result, rgba: result.rgba.buffer }, [result.rgba.buffer]);
 		}
 		if (type === 'generate') await generate(payload);
 	}

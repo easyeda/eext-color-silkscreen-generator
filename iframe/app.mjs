@@ -1,7 +1,9 @@
-import { SETTINGS_DEFAULTS, loadExtraSettings, readExtraSettings, mirrorAddress, syncSettings } from './settings.mjs';
+import { SETTINGS_DEFAULTS, isFluxPreset, loadExtraSettings, readExtraSettings, mirrorAddress, syncSettings } from './settings.mjs';
+import { fluxMask, fluxRaster } from './flux.mjs';
 import { requestCloudImage } from './cloud-image.mjs';
 import { generateCircuitArtwork, circuitPathHits } from './circuit-art.mjs';
 import { componentRegion, pointsBounds, regionPoints } from './regions.mjs';
+import { polygonContours, readBoardFeatures } from './pcb-geometry.mjs';
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CONFIG_KEY = 'easyedaColor.config.v1';
 const RESULT_KEY = 'easyedaColor.result.v1';
@@ -94,11 +96,11 @@ export function normalizeScene(raw) {
   };
   const segments = (raw.outlineSegments || []).map(s => ({ ...s, a:point(s.a.x,s.a.y), b:point(s.b.x,s.b.y), angle:s.angle===undefined?undefined:-s.angle, radius:s.radius ? s.radius * sx : undefined }));
   const components=(raw.components || []).map(box); const keepouts=(raw.keepouts || raw.components || []).map(box);
-  // The final artwork mask must match the visible SVG keepout set exactly.
-  const manufacturingKeepouts=keepouts;
+  const features=(raw.features || []).map(box);
+  const manufacturingKeepouts=[...features,...keepouts];
   return { version:1, units:'normalized-svg', viewBox:{width:viewWidth,height:viewHeight}, boardBounds:{minX:0,minY:0,maxX:viewWidth,maxY:viewHeight},
-    sourceBounds:b, boardPath: stitchOutline(segments, viewWidth, viewHeight), components, keepouts, manufacturingKeepouts,
-    anchors:findAnchors(keepouts, viewWidth, viewHeight), transform:{sx,sy,originX:b.minX,originY:b.maxY,flipY:true} };
+    sourceBounds:b, boardPath: stitchOutline(segments, viewWidth, viewHeight), components, keepouts, features, manufacturingKeepouts,
+    anchors:findAnchors(manufacturingKeepouts, viewWidth, viewHeight), transform:{sx,sy,originX:b.minX,originY:b.maxY,flipY:true} };
 }
 
 export function easyEdaImagePlacement(sourceBounds) {
@@ -189,34 +191,56 @@ export { componentRegion };
 export async function readEasyEdaScene() {
   if (!globalThis.eda) throw new Error('仅能在 EasyEDA Pro 扩展 iframe 中读取 PCB');
   const outlineLayer=getLayer('BOARD_OUTLINE');
-  const readPolylines=async()=>{try{return await eda.pcb_PrimitivePolyline?.getAll?.(undefined,outlineLayer)||[];}catch{return [];}};
-  const [lines,arcs,polylines,components]=await Promise.all([
+  const [lines,arcs,polylines]=await Promise.all([
     eda.pcb_PrimitiveLine.getAll(undefined,outlineLayer), eda.pcb_PrimitiveArc.getAll(undefined,outlineLayer),
-    readPolylines(),
-    eda.pcb_PrimitiveComponent.getAll(),
+    eda.pcb_PrimitivePolyline?.getAll?.(undefined,outlineLayer) ?? [],
   ]);
   const outline=[...lines,...arcs,...polylines];
   const outlineBox=outline.length ? await eda.pcb_Primitive.getPrimitivesBBox(outline) : undefined;
-  const compBoxes=[];
-  for (const comp of components) {
-    const designator=String(comp.getState_Designator?.() || ''); const name=String(comp.getState_Name?.() || comp.getState_Component?.()?.name || '');
-    const category=componentCategory(designator,name);const id=comp.getState_PrimitiveId();const b=await eda.pcb_Primitive.getPrimitivesBBox([comp]).catch(()=>undefined);if(!b)continue;
-    const pins=await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(()=>undefined);const pinBox=pins?.length?await eda.pcb_Primitive.getPrimitivesBBox(pins).catch(()=>undefined):undefined;
-    const base=chooseComponentBox(b,pinBox,category),pinPoints=(pins||[]).map(p=>({x:Number(p.getState_X?.()),y:Number(p.getState_Y?.())})).filter(p=>Number.isFinite(p.x)&&Number.isFinite(p.y));
-    const region=componentRegion(base,pinPoints,category,{x:Number(comp.getState_X?.()),y:Number(comp.getState_Y?.())},Number(comp.getState_Rotation?.())||0);
-    compBoxes.push({...region,id,designator,name,category,type:'component'});
+  const polylineOutlines=[];
+  for(const p of polylines){
+    const polygon=p.getState_Polygon(), source=polygon.getSource();
+    const bounds=outline.length===1?outlineBox:await eda.pcb_Primitive.getPrimitivesBBox([p]);
+    if(source[0]==='R'){
+      const rect=[...source];
+      if(!bounds||Math.abs(-rect[2]-bounds.maxY)<Math.abs(rect[2]-bounds.maxY))rect[2]*=-1;
+      polylineOutlines.push(polygonSourceOutline(rect));
+    }else{
+      for(const points of await polygonContours(polygon,bounds)){
+        polylineOutlines.push({segments:closedPointSegments(points),bounds:pointsBounds(points)});
+      }
+    }
   }
-  const polylineOutlines=polylines.map(p=>{try{return polygonSourceOutline(p.getState_Polygon().getSource());}catch{return {segments:[],bounds:undefined};}});
   const exactPolylineBounds=polylineOutlines.map(o=>o.bounds).filter(Boolean);
   let boardBounds=!lines.length&&!arcs.length&&exactPolylineBounds.length?{minX:Math.min(...exactPolylineBounds.map(b=>b.minX)),minY:Math.min(...exactPolylineBounds.map(b=>b.minY)),maxX:Math.max(...exactPolylineBounds.map(b=>b.maxX)),maxY:Math.max(...exactPolylineBounds.map(b=>b.maxY))}:outlineBox;
+
+  // Read pins on both sides for through holes. Only top bodies obstruct top silk.
+  const topLayer=getLayer('TOP');
+  const components=await eda.pcb_PrimitiveComponent.getAll();
+  const topBoxes=[], fallbackBoxes=[], boardPins=[];
+  for (const comp of components) {
+    const parentLayer=comp.getState_Layer(),onTop=parentLayer===topLayer;
+    const id=comp.getState_PrimitiveId();
+    const pins=(await (comp.getAllPins?.() ?? eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id))) || [];
+    for(const pad of pins)boardPins.push({pad,parentLayer});
+    if (boardBounds && !onTop) continue;
+    const designator=String(comp.getState_Designator?.() || ''); const name=String(comp.getState_Name?.() || comp.getState_Component?.()?.name || '');
+    const category=componentCategory(designator,name);const b=await eda.pcb_Primitive.getPrimitivesBBox([comp]).catch(()=>undefined);if(!b)continue;
+    const pinBox=pins.length?await eda.pcb_Primitive.getPrimitivesBBox(pins).catch(()=>undefined):undefined;
+    const base=chooseComponentBox(b,pinBox,category),pinPoints=(pins||[]).map(p=>({x:Number(p.getState_X?.()),y:Number(p.getState_Y?.())})).filter(p=>Number.isFinite(p.x)&&Number.isFinite(p.y));
+    const region=componentRegion(base,pinPoints,category,{x:Number(comp.getState_X?.()),y:Number(comp.getState_Y?.())},Number(comp.getState_Rotation?.())||0);
+    if (!boardBounds) fallbackBoxes.push(region);
+    if (onTop) topBoxes.push({...region,id,designator,name,category,type:'component'});
+  }
+  const features=await readBoardFeatures(eda,globalThis.EPCB_LayerId,boardPins);
   if(!boardBounds) {
-    const all=[...compBoxes]; if(!all.length) throw new Error('当前 PCB 没有可识别的板框或器件');
+    const all=[...fallbackBoxes,...features]; if(!all.length) throw new Error('当前 PCB 没有可识别的板框或器件');
     boardBounds=inflateBox({minX:Math.min(...all.map(x=>x.minX)),minY:Math.min(...all.map(x=>x.minY)),maxX:Math.max(...all.map(x=>x.maxX)),maxY:Math.max(...all.map(x=>x.maxY))},100);
   }
   const outlineSegments=[...lines.map(l=>({kind:'line',a:{x:l.getState_StartX(),y:l.getState_StartY()},b:{x:l.getState_EndX(),y:l.getState_EndY()}})),
     ...arcs.map(a=>{const p={x:a.getState_StartX(),y:a.getState_StartY()};const q={x:a.getState_EndX(),y:a.getState_EndY()};const angle=a.getState_ArcAngle();const radius=dist(p,q)/(2*Math.max(.001,Math.abs(Math.sin(angle*Math.PI/360))));return {kind:'arc',a:p,b:q,angle,radius};})];
   polylineOutlines.forEach(outline=>outlineSegments.push(...outline.segments));
-  return normalizeScene({boardBounds,outlineSegments,components:compBoxes,keepouts:compBoxes});
+  return normalizeScene({boardBounds,outlineSegments,components:topBoxes,features});
 }
 
 export function demoScene() {
@@ -228,7 +252,8 @@ export function demoScene() {
       {id:'J1',designator:'J1',name:'USB-C',category:'connector',type:'component',minX:0,minY:330,maxX:230,maxY:570},
       {id:'D1',designator:'D1',name:'RGB LED',category:'led',type:'component',minX:1260,minY:160,maxX:1400,maxY:300},
       {id:'SW1',designator:'SW1',name:'BOOT',category:'button',type:'component',minX:1240,minY:650,maxX:1440,maxY:810}],keepouts:[]};
-  raw.keepouts=[...raw.components,{id:'H1',type:'mounting-hole',minX:90,minY:80,maxX:190,maxY:180},{id:'H2',type:'mounting-hole',minX:1410,minY:720,maxX:1510,maxY:820}];
+  raw.keepouts=raw.components;
+  raw.features=[{id:'H1',type:'hole',minX:90,minY:80,maxX:190,maxY:180},{id:'H2',type:'hole',minX:1410,minY:720,maxX:1510,maxY:820}];
   return normalizeScene(raw);
 }
 
@@ -275,12 +300,23 @@ export function conflictReport(spec, scene) {
   return spec.paths.map(p=>{const b=pathBBox(p.d);const hits=scene.keepouts.filter(k=>boxesIntersect(b,k)); const area=Math.max(1,(b.maxX-b.minX)*(b.maxY-b.minY)); const overlap=hits.reduce((sum,k)=>{const w=Math.max(0,Math.min(b.maxX,k.maxX)-Math.max(b.minX,k.minX));const h=Math.max(0,Math.min(b.maxY,k.maxY)-Math.max(b.minY,k.minY));return sum+w*h;},0);return {id:p.id,role:p.role,bbox:b,hits:hits.map(h=>h.id),ratio:Math.min(1,overlap/area)};});
 }
 
+function maskSpacing(scene, flux) {
+  // Match the reference PCB pipeline's 0.40 mm edge and 0.35 mm feature clearances.
+  const unitsPerMm=scene.transform.sx/0.0254;
+  return flux ? {edge:0.4*unitsPerMm,gap:0.35*unitsPerMm} : {edge:Math.max(2,scene.viewBox.width*.006),gap:0};
+}
+
 function createSvg(scene,spec,options={}) {
   const {width,height}=scene.viewBox; const svg=el('svg',{viewBox:`0 0 ${width} ${height}`,'data-kind':'easyeda-color-artwork'});
   const defs=el('defs'); const mask=el('mask',{id:'manufacturing-mask',maskUnits:'userSpaceOnUse',x:0,y:0,width,height});
-  mask.append(el('path',{d:scene.boardPath,fill:'white',stroke:'black','stroke-width':Math.max(4,width*.012),'fill-rule':'evenodd'}));
+  const {edge,gap}=maskSpacing(scene,spec?.model?.source==='flux');
+  mask.append(el('path',{d:scene.boardPath,fill:'white',stroke:'black','stroke-width':edge*2,'fill-rule':'evenodd'}));
   const regionElement=(region,attrs={})=>region.points?.length?el('polygon',{points:regionPoints(region).map(p=>`${p.x},${p.y}`).join(' '),...attrs}):el('rect',{x:region.minX,y:region.minY,width:region.maxX-region.minX,height:region.maxY-region.minY,rx:Math.min(8,(region.maxX-region.minX)/4),...attrs});
-  const activeKeepouts=spec?.kind==='raster'?[]:scene.keepouts;activeKeepouts.forEach(k=>mask.append(regionElement(k,{fill:'black'}))); defs.append(mask); svg.append(defs);
+  if (spec?.kind!=='raster'||options.rasterView!=='raw') {
+    const regions=spec?.kind==='raster'&&!spec.avoidKeepouts?scene.features:scene.manufacturingKeepouts;
+    regions.forEach(k=>mask.append(regionElement(k,{fill:'black',stroke:'black','stroke-width':2*gap,'stroke-linejoin':'round'})));
+  }
+  defs.append(mask); svg.append(defs);
   svg.append(el('path',{d:scene.boardPath,fill:options.transparent?'none':(spec?.background||'#14202b'),stroke:options.transparent?'none':'#4c6378','stroke-width':2,'fill-rule':'evenodd'}));
   const original=el('g',{class:'original-art','data-layer':'original'}); const clipped=el('g',{mask:'url(#manufacturing-mask)','data-layer':'artwork'});
   if(spec?.printBackground)clipped.append(el('path',{d:scene.boardPath,fill:spec.background,'fill-rule':'evenodd'}));
@@ -291,7 +327,7 @@ function createSvg(scene,spec,options={}) {
   } else (spec?.paths||[]).forEach(p=>{const attrs={d:p.d,fill:p.fill,stroke:p.stroke,'stroke-width':p.strokeWidth,opacity:p.opacity,'data-id':p.id,class:'art-path','fill-rule':'evenodd'};original.append(el('path',attrs));clipped.append(el('path',attrs));});
   original.style.display=options.showOriginal?'':'none';svg.append(original,clipped);
   const comps=el('g',{'data-layer':'components'});scene.components.forEach(c=>{comps.append(regionElement(c,{class:'component'}));comps.append(el('text',{x:c.minX+4,y:c.minY+14,fill:'#cbd5e1','font-size':11},`${c.designator||''} ${c.category||''}`));}); comps.style.display=options.showComponents===false?'none':'';svg.append(comps);
-  const keeps=el('g',{'data-layer':'keepouts'});scene.keepouts.forEach(k=>keeps.append(regionElement(k,{class:'keepout'}))); keeps.style.display=options.showKeepouts===false?'none':'';svg.append(keeps);
+  const keeps=el('g',{'data-layer':'keepouts'});scene.manufacturingKeepouts.forEach(k=>keeps.append(regionElement(k,{class:'keepout','data-type':k.type}))); keeps.style.display=options.showKeepouts===false?'none':'';svg.append(keeps);
   return svg;
 }
 
@@ -311,9 +347,29 @@ function setEngine(engine){const local=engine==='local';$('localEngineBtn').clas
 function render(){if(!state.scene)return;$('rasterViewLabel').hidden=!state.raster;const artwork=currentArtwork();const svg=createSvg(state.scene,artwork,options());svg.setAttribute('viewBox',`${state.view.x} ${state.view.y} ${state.view.w} ${state.view.h}`);$('stage').replaceChildren(svg);$('emptyState').style.display='none';
   svg.querySelectorAll('.art-path').forEach(p=>p.addEventListener('click',e=>{e.stopPropagation();selectPath(p.dataset.id);}));
   if(state.spec){const report=conflictReport(state.spec,state.scene);if($('showConflicts').checked){const g=el('g',{'data-layer':'conflicts'});report.filter(r=>r.hits.length).forEach(r=>g.append(el('rect',{x:r.bbox.minX,y:r.bbox.minY,width:r.bbox.maxX-r.bbox.minX,height:r.bbox.maxY-r.bbox.minY,class:'conflict'})));svg.append(g);}renderPathList(report);$('diagnostics').textContent=diagnosticText(report);}
-  else if(state.raster){$('pathList').replaceChildren();$('pathEditor').hidden=true;const layout=state.raster.imageLayout?`\nUNet 内核 ${state.raster.unetKernelLayout||'unknown'} · VAE ${state.raster.vaeBackend||'unknown'} · ${state.raster.vaeDecodeMode||'unknown'} · 输出 ${state.raster.declaredImageLayout||'unknown'} → ${state.raster.imageLayout}`:'';const scheduler=state.raster.scheduler?`\n调度器 ${state.raster.scheduler}`:'';const conditioning=state.raster.conditioningDelta!==undefined?`\n提示词条件差 ${state.raster.conditioningDelta.toFixed(5)} · ${state.raster.differingTokenCount} 个差异 token`:'';const constraint=state.raster.constraintMode?`\n约束 ${state.raster.constraintMode} · latent 开放率 ${Math.round((state.raster.latentSafeRatio??1)*100)}%`:'';const avoidance=state.raster.backend==='cloud'?'云端图像按提示词生成，未输入 BBOX 蒙版':state.raster.avoidKeepouts?`已将 SVG 的 ${state.scene.keepouts.length} 个器件框作为 Inpainting 背景条件输入；请检查原图中的保留效果`:'未启用 BBOX 留白';$('diagnostics').textContent=`${state.raster.backend==='cloud'?'云端图像':'本地 ONNX'} 栅格作品\n模型 ${state.raster.model.id}\nrevision ${state.raster.model.revision}\n后端 ${state.raster.backend} · ${state.raster.steps} 步 · seed ${state.raster.seed}${layout}${scheduler}${conditioning}${constraint}\n\n${avoidance}；焊盘和过孔不参与约束。`;}
+  else if(state.raster){
+    $('pathList').replaceChildren();
+    $('pathEditor').hidden=true;
+    const r=state.raster;
+    const lines=[
+      `${r.backend==='cloud'?'云端图像':'本地 ONNX'} 栅格作品`,
+      `模型 ${r.model.id}`, `revision ${r.model.revision}`,
+      `后端 ${r.backend} · ${r.steps} 步 · seed ${r.seed}`,
+    ];
+    if(r.imageLayout)lines.push(`UNet 内核 ${r.unetKernelLayout||'unknown'} · VAE ${r.vaeBackend||'unknown'} · ${r.vaeDecodeMode||'unknown'} · 输出 ${r.declaredImageLayout||'unknown'} → ${r.imageLayout}`);
+    if(r.scheduler)lines.push(`调度器 ${r.scheduler}`);
+    if(r.conditioningDelta!==undefined)lines.push(`提示词条件差 ${r.conditioningDelta.toFixed(5)} · ${r.differingTokenCount} 个差异 token`);
+    if(r.constraintMode)lines.push(`约束 ${r.constraintMode} · latent 开放率 ${Math.round((r.latentSafeRatio??1)*100)}%`);
+    if(r.processing?.focus){
+      const [x,y]=r.processing.focus;
+      lines.push(`构图建议位置 · 距左 ${Math.round(100*x)}% · 距上 ${Math.round(100*y)}%`);
+    }
+    lines.push('',r.avoidKeepouts?'按板框、焊盘、孔槽和顶层器件位置生成。':'按板框、焊盘和孔槽裁剪。');
+    $('diagnostics').textContent=lines.join('\n');
+  }
   else {$('pathList').replaceChildren();$('diagnostics').textContent='尚未生成';}
-  $('sceneStats').textContent=`板面 ${Math.round(state.scene.sourceBounds.maxX-state.scene.sourceBounds.minX)} × ${Math.round(state.scene.sourceBounds.maxY-state.scene.sourceBounds.minY)} mil\n器件框 ${state.scene.components.length}\n有效禁区 ${state.scene.keepouts.length}（仅 SVG 可见区域）\n锚点 ${state.scene.anchors.map(a=>a.name).join('、')}`;
+  const scene=state.scene, count=type=>scene.features.filter(f=>f.type===type).length;
+  $('sceneStats').textContent=`板面 ${Math.round(scene.sourceBounds.maxX-scene.sourceBounds.minX)} × ${Math.round(scene.sourceBounds.maxY-scene.sourceBounds.minY)} mil\n顶层器件 ${scene.components.length} · 焊盘 ${count('pad')}\n钻孔 ${count('hole')} · 过孔 ${count('via')} · 槽 ${count('slot')}\n锚点 ${scene.anchors.map(a=>a.name).join('、')}`;
 }
 function diagnosticText(report){const hit=report.filter(r=>r.hits.length);return hit.length?`${hit.length} 条路径与原始 BBOX 相交。\n${hit.map(r=>`${r.id}: ${r.hits.join(', ')} (${Math.round(r.ratio*100)}%)`).join('\n')}\n\n最终 PNG 已强制应用制造蒙版。`:'未检测到 BBOX 冲突；最终仍会应用制造蒙版。';}
 function renderPathList(report){$('pathList').replaceChildren(...state.spec.paths.map(p=>{const r=report.find(x=>x.id===p.id);const n=document.createElement('div');const swatch=document.createElement('i');const name=document.createElement('span');const badge=document.createElement('small');n.className=`path-item${state.selected===p.id?' selected':''}`;swatch.className='swatch';badge.className='badge';swatch.style.background=p.fill==='none'?p.stroke:p.fill;name.textContent=p.id;badge.textContent=`${p.role}${r?.hits.length?' · 冲突':''}`;n.append(swatch,name,badge);n.onclick=()=>selectPath(p.id);return n;}));}
@@ -323,8 +379,40 @@ function pushHistory(){const item=cloneArtwork();if(item){state.history.push(ite
 
 async function scan(useDemo=false){try{status('正在读取 PCB…');state.scene=useDemo?demoScene():await readEasyEdaScene();state.spec=null;state.raster=null;state.manufacturingMask=createManufacturingMask(state.scene);state.selected=null;fit();render();$('generateBtn').disabled=false;status(useDemo?'已加载内置演示板':'PCB 场景已读取');}catch(e){status(`读取失败：${e.message}`);if(!useDemo)$('emptyState').style.display='flex';}}
 
-export function createManufacturingMask(scene,size=512,avoidKeepouts=true){const canvas=document.createElement('canvas');canvas.width=size;canvas.height=size;const ctx=canvas.getContext('2d',{willReadFrequently:true});const scale=Math.min(size/scene.viewBox.width,size/scene.viewBox.height);const drawWidth=scene.viewBox.width*scale,drawHeight=scene.viewBox.height*scale,offsetX=(size-drawWidth)/2,offsetY=(size-drawHeight)/2;
-  ctx.fillStyle='#000';ctx.fillRect(0,0,size,size);ctx.save();ctx.translate(offsetX,offsetY);ctx.scale(scale,scale);ctx.fillStyle='#fff';ctx.strokeStyle='#000';ctx.lineWidth=Math.max(4,scene.viewBox.width*.012);const board=new Path2D(scene.boardPath);ctx.fill(board,'evenodd');ctx.stroke(board);ctx.fillStyle='#000';(avoidKeepouts?scene.keepouts:[]).forEach(k=>{const points=regionPoints(k);ctx.beginPath();ctx.moveTo(points[0].x,points[0].y);points.slice(1).forEach(p=>ctx.lineTo(p.x,p.y));ctx.closePath();ctx.fill();});ctx.restore();const pixels=ctx.getImageData(0,0,size,size).data;const mask=rgbaPixelsToMask(pixels,size*size);return {mask,mapping:{offsetX,offsetY,drawWidth,drawHeight,scale}};}
+export function createManufacturingMask(scene,size=512,avoidKeepouts=true,flux=false){
+  const canvas=document.createElement('canvas');
+  canvas.width=canvas.height=size;
+  const ctx=canvas.getContext('2d',{willReadFrequently:true});
+  const scale=Math.min(size/scene.viewBox.width,size/scene.viewBox.height);
+  const drawWidth=scene.viewBox.width*scale,drawHeight=scene.viewBox.height*scale;
+  const offsetX=(size-drawWidth)/2,offsetY=(size-drawHeight)/2;
+  const {edge,gap}=maskSpacing(scene,flux);
+  ctx.fillStyle='#000';
+  ctx.fillRect(0,0,size,size);
+  ctx.translate(offsetX,offsetY);
+  ctx.scale(scale,scale);
+  ctx.fillStyle='#fff';
+  ctx.strokeStyle='#000';
+  ctx.lineJoin='round';
+  ctx.lineWidth=edge*2;
+  const board=new Path2D(scene.boardPath);
+  ctx.fill(board,'evenodd');
+  ctx.stroke(board);
+  ctx.fillStyle='#000';
+  // Preserve small drill holes even on a large board downsampled to 512px.
+  ctx.lineWidth=Math.max(2*gap,1/scale);
+  for(const region of avoidKeepouts?scene.manufacturingKeepouts:scene.features){
+    const points=regionPoints(region);
+    ctx.beginPath();
+    ctx.moveTo(points[0].x,points[0].y);
+    for(let i=1;i<points.length;i++)ctx.lineTo(points[i].x,points[i].y);
+    ctx.closePath();
+    ctx.fill();
+    if(gap||region.type!=='component')ctx.stroke();
+  }
+  const mask=rgbaPixelsToMask(ctx.getImageData(0,0,size,size).data,size*size);
+  return {mask,mapping:{offsetX,offsetY,drawWidth,drawHeight,scale}};
+}
 
 async function sceneImage(withArtwork=false){const svg=createSvg(state.scene,withArtwork?state.spec:null,{showComponents:true,showKeepouts:true,transparent:false});if(withArtwork&&state.spec){const report=conflictReport(state.spec,state.scene);const g=el('g',{'data-layer':'repair-conflicts'});report.filter(r=>r.hits.length).forEach(r=>g.append(el('rect',{x:r.bbox.minX,y:r.bbox.minY,width:r.bbox.maxX-r.bbox.minX,height:r.bbox.maxY-r.bbox.minY,fill:'#ff000088',stroke:'#ff0000','stroke-width':5})));svg.append(g);}return svgToDataUrl(svg,'image/png',1200);}
 
@@ -374,20 +462,120 @@ async function generateCloudImage() {
 function localPrompt(text){const pairs=[['海洋生物','ocean life'],['蝠鲼','manta ray'],['魔鬼鱼','manta ray'],['鲸鱼','whale'],['鲨鱼','shark'],['章鱼','octopus'],['水母','jellyfish'],['机器人','robot'],['宇航员','astronaut'],['猫','cat'],['龙','dragon'],['花','flowers'],['流线','flowing ribbons'],['星空','starry sky'],['赛博朋克','cyberpunk'],['红色','red'],['蓝色','blue'],['绿色','green'],['黄色','yellow'],['紫色','purple'],['橙色','orange']];let translated=text;for(const [source,target] of pairs)translated=translated.replaceAll(source,` ${target} `);translated=translated.replace(/\b(?:PCB|printed circuit board|circuit board|silkscreen)\b/gi,' ');const hasChinese=/[\u3400-\u9fff]/u.test(translated);return {text:`${translated}. one large coherent subject made of broad continuous filled color regions, smooth bold contours, full-canvas flat poster illustration, background entirely solid black, 3 to 6 vivid solid colors, no text, no background texture`,hasUnsupportedChinese:hasChinese};}
 function progressText(p){if(p.phase==='generate')return `本地去噪 ${p.current}/${p.totalSteps}`;if(p.file&&p.total){const percent=Math.min(100,Math.round((p.loaded||0)/p.total*100));$('modelProgress').value=percent/100;const speed=p.speed?` · ${formatBytes(p.speed)}/s`:'';const files=p.totalFiles?`[${p.index}/${p.totalFiles}] `:'';return `${files}${p.file} · ${percent}%${speed}`;}return p.message||p.phase;}
 function localSource(config){if(config.localModelSource==='imported'){if(!config.importedModel)throw new Error('请先导入并选择完整模型目录');return {type:'imported',modelId:config.importedModel};}return {type:'remote',mirror:config.modelMirror||DEFAULT_CONFIG.modelMirror,manifest:config.resolvedManifest};}
-async function ensureLocalModel(config){if(config.localModelSource==='imported'){config.resolvedManifest=await selectedModel(config);return;}config.resolvedManifest=await selectedModel(config);const cached=await globalThis.EdaLocalOnnx.defaultModelStatus(config.resolvedManifest);if(cached.complete)return;status('正在下载并校验模型，可随时取消…');state.localBusy=true;await globalThis.EdaLocalOnnx.downloadDefaultModel(config.modelMirror,p=>{$('modelStatus').textContent=progressText(p);},config.resolvedManifest);await refreshModelStatus();}
-async function generateLocalArtwork(){
-  if(!state.scene)return;if(!globalThis.EdaLocalOnnx)throw new Error('本地推理模块未加载');const config=currentConfig();if(currentArtwork())pushHistory();$('generateBtn').disabled=true;$('cancelBtn').disabled=false;state.localBusy=true;state.controller=new AbortController();
-  try{
-    await ensureLocalModel(config);state.controller.signal.throwIfAborted();config.avoidKeepouts=config.avoidKeepouts&&globalThis.EdaLocalOnnx.isInpainting(config.resolvedManifest);const constraintPkg=createManufacturingMask(state.scene,512,config.avoidKeepouts);const outputPkg=createManufacturingMask(state.scene,512,false);state.manufacturingMask=outputPkg;const prompt=localPrompt($('themePrompt').value);
-    status(prompt.hasUnsupportedChinese?'正在本地生成；本地模型不理解的中文词可能被忽略，建议改用英文…':'正在本地生成；PCB 数据不会离开设备…');
-
-    const result=await globalThis.EdaLocalOnnx.generateLocal({prompt:prompt.text,negativePrompt:'text, letters, typography, thin parallel lines, vertical stripes, barcode, hatching, crosshatch, grid, checkerboard, mosaic, tiled pattern, repeating texture, scanlines, glitch, noise, malformed, blurry',seed:config.localSeed,steps:config.localSteps,guidance:config.localGuidance,backend:config.localBackend,avoidKeepouts:config.avoidKeepouts,source:localSource(config),mask:constraintPkg.mask,onProgress:p=>status(progressText(p))});
-    const process=processingOptions();const processedDataUrl=globalThis.EdaLocalOnnx.processLocalRaster(result.rgba,outputPkg.mask,process);
-    state.raster={kind:'raster',title:'Local ONNX Artwork',rawDataUrl:result.rawDataUrl,processedDataUrl,rawRgba:result.rgba,mask:outputPkg.mask,mapping:outputPkg.mapping,avoidKeepouts:config.avoidKeepouts,seed:result.seed,steps:result.steps,backend:result.backend,unetKernelLayout:result.unetKernelLayout,vaeBackend:result.vaeBackend,vaeDecodeMode:result.vaeDecodeMode,imageLayout:result.imageLayout,declaredImageLayout:result.declaredImageLayout,scheduler:result.scheduler,conditioningDelta:result.conditioningDelta,differingTokenCount:result.differingTokenCount,latentSafeRatio:result.latentSafeRatio,constraintMode:result.constraintMode,processing:process,model:{id:config.localModelSource==='imported'?config.importedModel:config.resolvedManifest.id,revision:config.localModelSource==='imported'?'imported':config.resolvedManifest.revision,source:config.localModelSource}};
-    state.spec=null;localStorage.setItem('easyedaColor.recentArtwork.v1',JSON.stringify({kind:'raster',seed:result.seed,steps:result.steps,backend:result.backend,model:state.raster.model,createdAt:new Date().toISOString()}));$('reprocessBtn').disabled=false;$('applyBtn').disabled=false;render();status(`本地生成完成：${result.backend} · ${result.steps} 步 · seed ${result.seed}`);
-  }catch(e){status(e.name==='AbortError'?`本地生成已取消，上一有效版本已保留`:`本地生成失败：${e.message}。可切换云端模型，上一作品未丢失。`);}finally{state.controller=null;state.localBusy=false;$('generateBtn').disabled=false;$('cancelBtn').disabled=true;}
+async function ensureLocalModel(config,verify=false){
+  const { signal }=state.controller;
+  config.resolvedManifest=await selectedModel(config);
+  signal.throwIfAborted();
+  if(config.localModelSource==='imported'){
+    if(config.resolvedManifest.pipeline==='flux'){
+      const cached=await globalThis.EdaLocalOnnx.defaultModelStatus(config.resolvedManifest);
+      signal.throwIfAborted();
+      if(!cached.complete)throw new Error('FLUX.2 缓存不完整，请重新导入模型目录');
+    }
+    return;
+  }
+  if(!verify){
+    const cached=await globalThis.EdaLocalOnnx.defaultModelStatus(config.resolvedManifest);
+    signal.throwIfAborted();
+    if(cached.complete)return;
+  }
+  ++modelStatusRevision;
+  status('正在下载并校验模型，可随时取消…');
+  await globalThis.EdaLocalOnnx.downloadDefaultModel(config.modelMirror,p=>{
+    $('modelStatus').textContent=progressText(p);
+  },config.resolvedManifest);
+  await refreshModelStatus();
+  signal.throwIfAborted();
 }
-function reprocessRaster(){if(!state.raster)return;pushHistory();const process=processingOptions();state.raster.processedDataUrl=globalThis.EdaLocalOnnx.processLocalRaster(state.raster.rawRgba,state.raster.mask,process);state.raster.processing=process;render();status('已重新处理并再次应用制造蒙版');}
+
+async function generateFluxArtwork(config,signal){
+  const prompt=$('themePrompt').value.trim();
+  if(!prompt)throw new Error('请填写主题提示');
+  const output=createManufacturingMask(state.scene,512,true,true);
+  const board=fluxMask(output);
+  await ensureLocalModel(config);
+  signal.throwIfAborted();
+  ++modelStatusRevision;
+  $('modelProgress').removeAttribute('value');
+  $('modelStatus').textContent='正在加载 FLUX.2…';
+  status('正在浏览器中生成 FLUX.2 丝印…');
+  try {
+    const result=await globalThis.EdaLocalOnnx.generateFlux({
+      prompt, seed:config.localSeed, backend:config.localBackend, source:localSource(config), ...board,
+      onProgress:p=>{
+        const message=progressText(p);
+        if(p.phase==='load'&&p.total)$('modelProgress').value=p.loaded/p.total;
+        $('modelStatus').textContent=message;
+        status(message);
+      },
+    });
+    signal.throwIfAborted();
+    const raster=fluxRaster(result,output,config.resolvedManifest);
+    state.manufacturingMask=output;
+    $('modelProgress').value=1;
+    $('modelStatus').textContent='FLUX.2 Klein 4B · '+result.backend+' · '+result.steps+' 步';
+    return raster;
+  } catch(e) {
+    $('modelProgress').value=0;
+    $('modelStatus').textContent=signal.aborted?'已取消生成':e.message;
+    signal.throwIfAborted();
+    throw e;
+  }
+}
+
+async function generateSdArtwork(config){
+  await ensureLocalModel(config);
+  state.controller.signal.throwIfAborted();
+  config.avoidKeepouts=config.avoidKeepouts && globalThis.EdaLocalOnnx.isInpainting(config.resolvedManifest);
+  // Enforce the same mask after decoding, even when the model paints inside a keepout.
+  const outputPkg=createManufacturingMask(state.scene,512,config.avoidKeepouts);
+  state.manufacturingMask=outputPkg;
+  const prompt=localPrompt($('themePrompt').value);
+  status(prompt.hasUnsupportedChinese?'正在本地生成；本地模型不理解的中文词可能被忽略，建议改用英文…':'正在本地生成；PCB 数据不会离开设备…');
+
+  const result=await globalThis.EdaLocalOnnx.generateLocal({prompt:prompt.text,negativePrompt:'text, letters, typography, thin parallel lines, vertical stripes, barcode, hatching, crosshatch, grid, checkerboard, mosaic, tiled pattern, repeating texture, scanlines, glitch, noise, malformed, blurry',seed:config.localSeed,steps:config.localSteps,guidance:config.localGuidance,backend:config.localBackend,avoidKeepouts:config.avoidKeepouts,source:localSource(config),mask:outputPkg.mask,onProgress:p=>status(progressText(p))});
+  const process=processingOptions();const processedDataUrl=globalThis.EdaLocalOnnx.processLocalRaster(result.rgba,outputPkg.mask,process);
+  return {kind:'raster',title:'Local ONNX Artwork',rawDataUrl:result.rawDataUrl,processedDataUrl,rawRgba:result.rgba,mask:outputPkg.mask,mapping:outputPkg.mapping,avoidKeepouts:config.avoidKeepouts,seed:result.seed,steps:result.steps,backend:result.backend,unetKernelLayout:result.unetKernelLayout,vaeBackend:result.vaeBackend,vaeDecodeMode:result.vaeDecodeMode,imageLayout:result.imageLayout,declaredImageLayout:result.declaredImageLayout,scheduler:result.scheduler,conditioningDelta:result.conditioningDelta,differingTokenCount:result.differingTokenCount,latentSafeRatio:result.latentSafeRatio,constraintMode:result.constraintMode,processing:process,model:{id:config.localModelSource==='imported'?config.importedModel:config.resolvedManifest.id,revision:config.localModelSource==='imported'?'imported':config.resolvedManifest.revision,source:config.localModelSource}};
+}
+
+async function generateLocalArtwork(){
+  if(!state.scene||state.localBusy)return;
+  const config=currentConfig(), flux=isFluxPreset(config);
+  $('generateBtn').disabled=true;
+  $('cancelBtn').disabled=false;
+  state.localBusy=true;
+  state.controller=new AbortController();
+  if(flux){
+    $('scanBtn').disabled=$('demoBtn').disabled=true;
+    $('localSettings').closest('aside').inert=true;
+  }
+  try{
+    if(!globalThis.EdaLocalOnnx)throw new Error('本地推理模块未加载');
+    const result=flux ? await generateFluxArtwork(config,state.controller.signal) : await generateSdArtwork(config);
+    state.controller.signal.throwIfAborted();
+    pushHistory();
+    state.raster=result;
+    state.spec=null;
+    state.selected=null;
+    $('reprocessBtn').disabled=flux;
+    $('applyBtn').disabled=false;
+    render();
+    localStorage.setItem('easyedaColor.recentArtwork.v1',JSON.stringify({kind:'raster',seed:result.seed,steps:result.steps,backend:result.backend,model:result.model,createdAt:new Date().toISOString()}));
+    status(`本地生成完成：${result.backend} · ${result.steps} 步 · seed ${result.seed}`);
+  }catch(e){
+    status(e.name==='AbortError'?'本地生成已取消，上一作品已保留':`本地生成失败：${e.message}。上一作品已保留。`);
+  }finally{
+    if(flux){
+      $('scanBtn').disabled=$('demoBtn').disabled=false;
+      $('localSettings').closest('aside').inert=false;
+    }
+    state.controller=null;
+    state.localBusy=false;
+    $('generateBtn').disabled=false;
+    $('cancelBtn').disabled=true;
+  }
+}
+function reprocessRaster(){if(!state.raster||state.raster.model.source==='flux')return;pushHistory();const process=processingOptions();state.raster.processedDataUrl=globalThis.EdaLocalOnnx.processLocalRaster(state.raster.rawRgba,state.raster.mask,process);state.raster.processing=process;render();status('已重新处理并再次应用制造蒙版');}
 async function generateCircuit(){
   if(!state.scene)return;
   $('generateBtn').disabled=true;status('正在按器件布局规划彩虹装饰走线…');
@@ -400,7 +588,7 @@ async function generateCircuit(){
     status(`彩虹电路完成：${spec.routeCount} 条装饰走线 · seed ${spec.seed} · 已按 SVG BBOX 绕行`);
   }catch(e){status(`彩虹电路生成失败：${e.message}；上一作品保留`);}finally{$('generateBtn').disabled=false;}
 }
-async function generate(){if(currentConfig().artworkStyle==='rainbow-circuit')return generateCircuit();return currentConfig().engine==='local'?generateLocalArtwork():currentConfig().cloudModelSource==='image'?generateCloudImage():generateCloud();}
+async function generate(){if(state.localBusy)return;if(currentConfig().artworkStyle==='rainbow-circuit')return generateCircuit();return currentConfig().engine==='local'?generateLocalArtwork():currentConfig().cloudModelSource==='image'?generateCloudImage():generateCloud();}
 function cancelGeneration(){state.controller?.abort();if(state.localBusy){globalThis.EdaLocalOnnx?.cancelLocal();status('正在取消本地操作…');}}
 
 async function renderArtworkPng(){const svg=createSvg(state.scene,currentArtwork(),{transparent:true,showComponents:false,showKeepouts:false,rasterView:'processed'});let size=1800,data;do{data=await svgToDataUrl(svg,'image/png',size);size=Math.floor(size*.72);}while(Math.ceil((data.length-data.indexOf(',')-1)*.75)>2*1024*1024&&size>500);if(Math.ceil((data.length-data.indexOf(',')-1)*.75)>2*1024*1024)throw new Error('PNG 无法压缩到 2 MiB 内');return data;}
@@ -414,13 +602,81 @@ function fit(){if(!state.scene)return;state.view={x:0,y:0,w:state.scene.viewBox.
 function zoom(factor){const v=state.view,cx=v.x+v.w/2,cy=v.y+v.h/2;v.w*=factor;v.h*=factor;v.x=cx-v.w/2;v.y=cy-v.h/2;render();}
 function bindPan(){let start;const stage=$('stage');stage.onpointerdown=e=>{if(e.button!==0)return;start={x:e.clientX,y:e.clientY,v:{...state.view}};stage.setPointerCapture(e.pointerId);stage.classList.add('dragging');};stage.onpointermove=e=>{if(!start||!state.scene)return;const r=stage.getBoundingClientRect();state.view.x=start.v.x-(e.clientX-start.x)*start.v.w/r.width;state.view.y=start.v.y-(e.clientY-start.y)*start.v.h/r.height;render();};stage.onpointerup=()=>{start=null;stage.classList.remove('dragging');};stage.onwheel=e=>{e.preventDefault();zoom(e.deltaY>0?1.12:.89);};}
 
-function formatBytes(value){return value>=1024**3?`${(value/1024**3).toFixed(2)} GB`:`${(value/1024**2).toFixed(1)} MB`;}
-async function refreshImportedModels(){const records=globalThis.EdaLocalOnnx?.listImportedModels?.()||[];const selected=$('importedModel').value||currentConfig().importedModel;$('importedModel').replaceChildren(...records.map(record=>{const option=document.createElement('option');option.value=record.id;option.textContent=`${record.name} · ${formatBytes(record.size)}`;return option;}));if(records.some(r=>r.id===selected))$('importedModel').value=selected;if(!records.length){const option=document.createElement('option');option.value='';option.textContent='尚未导入';$('importedModel').append(option);}}
+function formatBytes(value){return value>=1e9?`${(value/1e9).toFixed(2)} GB`:`${(value/1e6).toFixed(1)} MB`;}
+async function refreshImportedModels(){
+  const records=globalThis.EdaLocalOnnx?.listImportedModels?.()||[];
+  const select=$('importedModel'), selected=select.value;
+  select.replaceChildren(...records.map(record=>{
+    const option=document.createElement('option');
+    option.value=record.id;
+    option.dataset.pipeline=record.manifest?.pipeline||'';
+    option.textContent=`${record.name} · ${formatBytes(record.size)}`;
+    return option;
+  }));
+  if(records.some(r=>r.id===selected))select.value=selected;
+  if(!records.length){
+    const option=document.createElement('option');
+    option.value='';
+    option.textContent='尚未导入';
+    select.append(option);
+  }
+}
 let modelStatusRevision=0;
-async function refreshModelStatus(){if(!globalThis.EdaLocalOnnx)return;const revision=++modelStatusRevision;const config=currentConfig();if(config.localModelSource==='imported'){const record=globalThis.EdaLocalOnnx.listImportedModels().find(r=>r.id===config.importedModel);$('modelProgress').value=record?1:0;$('modelStatus').textContent=record?`本地模型：${record.name} · ${formatBytes(record.size)}`:'请选择本地模型目录';return;}if(config.localModelPreset==='custom'){$('modelProgress').value=0;$('modelStatus').textContent='点击下载/校验，解析自定义模型链接并检查缓存';return;}const manifest=await selectedModel(config);const value=await globalThis.EdaLocalOnnx.defaultModelStatus(manifest);if(revision!==modelStatusRevision)return;$('modelProgress').value=value.total?value.cached/value.total:0;$('modelStatus').textContent=`${manifest.displayName} · ${value.complete?'已缓存':'已缓存 '+formatBytes(value.cached)+' /'} ${formatBytes(value.total)}`;}
-async function downloadModel(){const config=currentConfig();state.controller=new AbortController();$('downloadModelBtn').disabled=true;$('cancelBtn').disabled=false;state.localBusy=true;try{config.resolvedManifest=await selectedModel(config);state.controller.signal.throwIfAborted();await globalThis.EdaLocalOnnx.downloadDefaultModel(config.modelMirror,p=>{$('modelStatus').textContent=progressText(p);},config.resolvedManifest);await refreshModelStatus();status('模型下载和 SHA-256 校验完成，可离线生成');}catch(e){status(`模型下载失败或已取消：${e.message}`);}finally{state.controller=null;state.localBusy=false;$('downloadModelBtn').disabled=false;$('cancelBtn').disabled=true;}}
-async function importModel(event){const files=event.target.files;if(!files?.length)return;$('modelProgress').value=0;status('正在导入并校验模型目录…');try{const record=await globalThis.EdaLocalOnnx.importModelFolder(files,p=>{$('modelStatus').textContent=progressText(p);});await refreshImportedModels();$('importedModel').value=record.id;$('localModelSource').value='imported';syncSettings(currentConfig(),$);status(`已导入 ${record.name}（${formatBytes(record.size)}）`);}catch(e){status(`导入失败：${e.message}`);}finally{event.target.value='';}}
-async function deleteModel(){const id=$('importedModel').value;if(!id){status('没有可删除的导入模型');return;}await globalThis.EdaLocalOnnx.deleteImportedModel(id);await refreshImportedModels();status('已删除所选导入模型及其专用缓存');}
+async function refreshModelStatus(){if(!globalThis.EdaLocalOnnx)return;const revision=++modelStatusRevision;const config=currentConfig();
+  syncSettings(config,$);
+  if(config.localModelSource==='imported'){const record=globalThis.EdaLocalOnnx.listImportedModels().find(r=>r.id===config.importedModel);$('modelProgress').value=record?1:0;$('modelStatus').textContent=record?`本地模型：${record.name} · ${formatBytes(record.size)}`:'请选择本地模型目录';return;}if(config.localModelPreset==='custom'){$('modelProgress').value=0;$('modelStatus').textContent='点击下载/校验，解析自定义模型链接并检查缓存';return;}const manifest=await selectedModel(config);const value=await globalThis.EdaLocalOnnx.defaultModelStatus(manifest);if(revision!==modelStatusRevision)return;$('modelProgress').value=value.total?value.cached/value.total:0;$('modelStatus').textContent=`${manifest.displayName} · ${value.complete?'已缓存':'已缓存 '+formatBytes(value.cached)+' /'} ${formatBytes(value.total)}`;}
+async function transferModel(transfer){
+  if(state.localBusy)return;
+  state.controller=new AbortController();
+  state.localBusy=true;
+  $('localSettings').inert=true;
+  $('generateBtn').disabled=true;
+  $('cancelBtn').disabled=false;
+  try{
+    await transfer(state.controller.signal);
+  }finally{
+    state.controller=null;
+    state.localBusy=false;
+    $('localSettings').inert=false;
+    $('generateBtn').disabled=false;
+    $('cancelBtn').disabled=true;
+  }
+}
+async function downloadModel(){
+  try{
+    await transferModel(async()=>{
+      await ensureLocalModel(currentConfig(),true);
+      status('模型下载和 SHA-256 校验完成，可离线生成');
+    });
+  }catch(e){
+    status(e.name==='AbortError'?'已取消下载，已缓存文件可继续使用':`模型下载失败：${e.message}`);
+    await refreshModelStatus().catch(error=>{$('modelStatus').textContent=error.message;});
+  }
+}
+async function importModel(event){
+  const files=event.target.files;
+  if(!files?.length)return;
+  try{
+    await transferModel(async signal=>{
+      ++modelStatusRevision;
+      $('modelProgress').value=0;
+      status('正在导入并校验模型目录…');
+      const record=await globalThis.EdaLocalOnnx.importModelFolder(files,p=>{
+        $('modelStatus').textContent=progressText(p);
+      },signal);
+      await refreshImportedModels();
+      $('importedModel').value=record.id;
+      $('localModelSource').value='imported';
+      status(`已导入 ${record.name}（${formatBytes(record.size)}）`);
+    });
+  }catch(e){
+    status(e.name==='AbortError'?'已取消导入':`导入失败：${e.message}`);
+  }finally{
+    event.target.value='';
+    await refreshModelStatus().catch(error=>{$('modelStatus').textContent=error.message;});
+  }
+}
+async function deleteModel(){const id=$('importedModel').value;if(!id){status('没有可删除的导入模型');return;}await globalThis.EdaLocalOnnx.deleteImportedModel(id);await refreshImportedModels();await refreshModelStatus();status('已删除所选导入模型及其专用缓存');}
 
 async function init(){const loaded=await loadConfig();await refreshImportedModels();if(loaded.importedModel)$('importedModel').value=loaded.importedModel;await refreshModelStatus().catch(e=>{$('modelStatus').textContent=`缓存检查失败：${e.message}`;});bindPan();bindSettings();$('scanBtn').onclick=()=>scan(false);$('demoBtn').onclick=()=>scan(true);$('saveConfigBtn').onclick=()=>saveConfig().catch(e=>status(e.message));$('generateBtn').onclick=generate;$('cancelBtn').onclick=cancelGeneration;$('applyBtn').onclick=applyToPcb;$('undoApplyBtn').onclick=undoApply;
   $('localEngineBtn').onclick=()=>setEngine('local');$('cloudEngineBtn').onclick=()=>setEngine('cloud');$('downloadModelBtn').onclick=downloadModel;$('importModelInput').onchange=importModel;$('deleteModelBtn').onclick=()=>deleteModel().catch(e=>status(`删除失败：${e.message}`));$('randomSeedBtn').onclick=()=>{$('localSeed').value=crypto.getRandomValues(new Uint32Array(1))[0];};$('reprocessBtn').onclick=reprocessRaster;$('rasterView').onchange=render;

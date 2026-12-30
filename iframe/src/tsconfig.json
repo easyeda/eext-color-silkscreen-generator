@@ -1,0 +1,10 @@
+{
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"incremental": false,
+		"skipLibCheck": true,
+		"lib": ["ESNext", "DOM", "WebWorker"],
+		"types": ["@webgpu/types"]
+	},
+	"include": ["./*.ts"]
+}

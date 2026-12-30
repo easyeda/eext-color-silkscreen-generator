@@ -1,17 +1,23 @@
 # AI 彩色丝印生成器
 
 基于 [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) 的 PCB 彩色丝印生成扩展。
-读取板框和器件 BBOX 作为生成条件，在浏览器内本机运行 Stable Diffusion 出图，一键写回顶层彩色丝印。
+读取板框和器件 BBOX 作为生成条件，在浏览器内运行 Stable Diffusion 或 FLUX.2 出图，一键写回顶层彩色丝印。
 
-- 默认inpainting模型：[sd15-inpainting-onnx-fp32](https://huggingface.co/JasonYANG170/sd15-inpainting-onnx-fp32)
-- 默认文生图模型：[sd15-text-to-image-onnx-fp32](https://huggingface.co/JasonYANG170/sd15-text-to-image-onnx-fp32)
+- EDA 专项训练的彩色丝印生成模型 [FLUX.2-klein-4B-EDA-Silkscreen](https://huggingface.co/JasonYANG170/FLUX.2-klein-4B-EDA-Silkscreen)
+
 - 默认模型镜像站：[🤗HuggingFace](https://huggingface.co/)
 
 ## 功能
 
 ### ✅ 支持本地生图模型生成彩色丝印
 
-这个模式会在浏览器中部署一个文生图模型
+在「本地 ONNX」中选择模型，首次使用时点击「下载/校验模型」。模型缓存在浏览器中，之后可以离线生成。
+
+#### FLUX.2-klein-4B-EDA-Silkscreen
+
+基于 FLUX.2 Klein 4B 文生图模型，结合针对 PCB 彩色丝印场景训练的构图模型，实现根据板框、焊盘、孔槽及器件分布生成定制化彩色丝印。
+
+![FLUX.2 在浏览器中生成的山峦落日原图，尚未按板框裁切](images/image.png)
 
 #### 普通生成
 
@@ -49,8 +55,6 @@ Inpainting生成则可以根据PCB布局位置来生成对应图片
 
 扩展基于 ONNX Runtime Web 构建，调度器、CFG 和 latent 打包为手写实现。首次运行默认从镜像站在线拉取 ONNX 模型，若镜像站无法拉取，也可通过本地导入 ONNX 模型文件夹（可从 [HuggingFace](https://huggingface.co/) 或[魔搭社区](https://www.modelscope.cn/)获取源文件，本地导入时直接选择源文件夹即可自动解析），导入后文件会存入浏览器缓存。
 
-仅支持 512px FP32 / PNDM epsilon 的 Diffusers ONNX 目录，不支持任意单个 `.onnx` 文件。目录导入至少需要以下文件，允许外层再包一层文件夹：
-
 ```text
 model_index.json
 scheduler/scheduler_config.json
@@ -66,8 +70,8 @@ vae_decoder/model.onnx
 
 1. 完全使用本地模型对配置要求较高，建议多核、高主频、大内存的设备。
 2. 本地模型使用前会读取缓存、加载 ONNX、分配内存并初始化 WASM，首次使用需要一些准备时间，出现卡顿是正常现象。
-3. 提示词建议使用英文，本地 CLIP tokenizer 不理解的中文词会被忽略。
-4. 每次生成都会重建 Worker，连续换 seed 试效果需要重新加载 UNet 权重。
+3. SD 1.5 建议使用英文提示词，FLUX.2 可以直接使用中文。
+4. 每次生成都会重建 Worker 并从缓存重新加载权重。
 
 ## 安装
 
@@ -80,7 +84,7 @@ vae_decoder/model.onnx
 1. 打开生成器后自动读取板框和器件，也可加载内置演示板检查界面。
 2. 选择图案样式和引擎，本地模式首次使用先点"下载/校验模型"。
 3. 填写主题提示词，点"生成"，过程中可随时取消，上一版预览会保留。
-4. 用栅格处理调整配色和透明度，满意后点"应用到 PCB"，可用"撤销写回"回退。
+4. 检查预览，使用 SD 1.5 时还可调整配色和透明度。满意后点"应用到 PCB"，可用"撤销写回"回退。
 
 ## 致谢
 

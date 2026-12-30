@@ -8,9 +8,16 @@ export function mirrorAddress(preset, custom) {
   return preset === 'huggingface' ? 'https://huggingface.co' : preset === 'hf-mirror' ? 'https://hf-mirror.com' : custom.trim().replace(/\/+$/, '');
 }
 
+export function isFluxPreset(config) {
+  return config.localModelSource === 'imported'
+    ? config.importedPipeline === 'flux'
+    : config.localModelPreset === 'flux';
+}
+
 export function settingsVisibility(config) {
   const remote = config.localModelSource !== 'imported';
-  return { remote, imported: !remote, customModel: remote && config.localModelPreset === 'custom',
+  const flux = isFluxPreset(config);
+  return { remote, flux, imported: !remote, customModel: remote && config.localModelPreset === 'custom',
     customMirror: remote && config.mirrorPreset === 'custom', llm: config.cloudModelSource !== 'image',
     image: config.cloudModelSource === 'image', bbox: !remote || config.localModelPreset !== 'standard' };
 }
@@ -23,7 +30,11 @@ export function loadExtraSettings(saved, $) {
 }
 
 export function readExtraSettings($) {
-  return { ...Object.fromEntries(Object.keys(SETTINGS_DEFAULTS).map(key => [key, $(key).value])), customMirrorAddress: $('modelMirror').value || '' };
+  return {
+    ...Object.fromEntries(Object.keys(SETTINGS_DEFAULTS).map(key => [key, $(key).value])),
+    customMirrorAddress: $('modelMirror').value || '',
+    importedPipeline: $('importedModel').selectedOptions[0]?.dataset.pipeline,
+  };
 }
 
 export function syncSettings(config, $) {
@@ -36,7 +47,8 @@ export function syncSettings(config, $) {
   $('cloudSettings').hidden = circuit || config.engine !== 'cloud';
   for (const [id, show] of Object.entries({ remoteModelSettings: visible.remote, importedModelSettings: visible.imported,
     customModelLabel: visible.customModel, customMirrorLabel: visible.customMirror,
-    cloudLlmSettings: visible.llm, cloudImageSettings: visible.image, avoidKeepoutsLabel: visible.bbox,
-    rasterProcessingSettings: !circuit && (config.engine === 'local' || visible.image) })) $(id).hidden = !show;
+    fluxSettings: visible.flux, diffusionSettings: !visible.flux,
+    cloudLlmSettings: visible.llm, cloudImageSettings: visible.image, avoidKeepoutsLabel: visible.bbox && !visible.flux,
+    rasterProcessingSettings: !circuit && (config.engine === 'local' ? !visible.flux : visible.image) })) $(id).hidden = !show;
   $('avoidKeepouts').disabled = !visible.bbox;
 }

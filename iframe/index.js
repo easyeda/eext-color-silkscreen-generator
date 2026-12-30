@@ -19,10 +19,15 @@
   function mirrorAddress(preset, custom) {
     return preset === "huggingface" ? "https://huggingface.co" : preset === "hf-mirror" ? "https://hf-mirror.com" : custom.trim().replace(/\/+$/, "");
   }
+  function isFluxPreset(config) {
+    return config.localModelSource === "imported" ? config.importedPipeline === "flux" : config.localModelPreset === "flux";
+  }
   function settingsVisibility(config) {
     const remote = config.localModelSource !== "imported";
+    const flux = isFluxPreset(config);
     return {
       remote,
+      flux,
       imported: !remote,
       customModel: remote && config.localModelPreset === "custom",
       customMirror: remote && config.mirrorPreset === "custom",
@@ -38,7 +43,11 @@
     if (saved.customMirrorAddress) $2("modelMirror").value = saved.customMirrorAddress;
   }
   function readExtraSettings($2) {
-    return { ...Object.fromEntries(Object.keys(SETTINGS_DEFAULTS).map((key) => [key, $2(key).value])), customMirrorAddress: $2("modelMirror").value || "" };
+    return {
+      ...Object.fromEntries(Object.keys(SETTINGS_DEFAULTS).map((key) => [key, $2(key).value])),
+      customMirrorAddress: $2("modelMirror").value || "",
+      importedPipeline: $2("importedModel").selectedOptions[0]?.dataset.pipeline
+    };
   }
   function syncSettings(config, $2) {
     const visible = settingsVisibility(config);
@@ -53,12 +62,63 @@
       importedModelSettings: visible.imported,
       customModelLabel: visible.customModel,
       customMirrorLabel: visible.customMirror,
+      fluxSettings: visible.flux,
+      diffusionSettings: !visible.flux,
       cloudLlmSettings: visible.llm,
       cloudImageSettings: visible.image,
-      avoidKeepoutsLabel: visible.bbox,
-      rasterProcessingSettings: !circuit && (config.engine === "local" || visible.image)
+      avoidKeepoutsLabel: visible.bbox && !visible.flux,
+      rasterProcessingSettings: !circuit && (config.engine === "local" ? !visible.flux : visible.image)
     })) $2(id).hidden = !show;
     $2("avoidKeepouts").disabled = !visible.bbox;
+  }
+
+  // iframe/flux.mjs
+  var SIZE = 512;
+  function fluxMask({ mask, mapping }) {
+    const width = Math.max(1, Math.round(mapping.drawWidth));
+    const height = Math.max(1, Math.round(mapping.drawHeight));
+    const x = Math.round(mapping.offsetX), y = Math.round(mapping.offsetY);
+    const cropped = new Uint8Array(width * height);
+    for (let row = 0; row < height; row++) {
+      const start = (y + row) * SIZE + x;
+      cropped.set(mask.subarray(start, start + width), row * width);
+    }
+    if (!cropped.some(Boolean)) throw new Error("\u677F\u5185\u6CA1\u6709\u53EF\u7ED8\u5236\u533A\u57DF");
+    return { width, height, mask: cropped };
+  }
+  function fluxRaster(result, output, manifest) {
+    const image = document.createElement("canvas");
+    image.width = result.width;
+    image.height = result.height;
+    image.getContext("2d").putImageData(new ImageData(result.rgba, image.width, image.height), 0, 0);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = SIZE;
+    const ctx = canvas.getContext("2d");
+    const { mask, mapping } = output;
+    const scale = Math.max(mapping.drawWidth / image.width, mapping.drawHeight / image.height);
+    const w = image.width * scale, h = image.height * scale;
+    ctx.drawImage(image, (SIZE - w) / 2, (SIZE - h) / 2, w, h);
+    const rawDataUrl = canvas.toDataURL();
+    const pixels = ctx.getImageData(0, 0, SIZE, SIZE);
+    const rawRgba = pixels.data.slice();
+    for (let i = 0; i < mask.length; i++) pixels.data[i * 4 + 3] &= mask[i];
+    ctx.putImageData(pixels, 0, 0);
+    return {
+      kind: "raster",
+      title: "FLUX.2 Klein 4B",
+      rawDataUrl,
+      rawRgba,
+      mask,
+      mapping,
+      processedDataUrl: canvas.toDataURL(),
+      avoidKeepouts: true,
+      seed: result.seed,
+      steps: result.steps,
+      backend: result.backend,
+      scheduler: "Euler",
+      processing: { focus: result.focus, fullColor: true },
+      model: { id: manifest.id, revision: manifest.revision, source: "flux" }
+    };
   }
 
   // iframe/cloud-image.mjs
@@ -279,6 +339,139 @@
     return scene.keepouts.filter((region) => points.some((p) => pointInRegion(p, region, padding)));
   }
 
+  // iframe/pcb-geometry.mjs
+  function place(x, y, degrees) {
+    const angle = degrees * Math.PI / 180, c = Math.cos(angle), s = Math.sin(angle);
+    return (dx, dy) => ({ x: x + dx * c - dy * s, y: y + dx * s + dy * c });
+  }
+  function shapePoints(shape, transform) {
+    const [type, w, h = w, corner = 0] = shape;
+    if (!(w > 0 && h > 0)) return [];
+    if (type === "ELLIPSE" || type === "ROUND" || type === "NGON") {
+      const sides = type === "NGON" ? Math.max(3, Math.min(256, h)) : 32;
+      const height = type === "NGON" ? w : h;
+      return Array.from({ length: sides }, (_, i) => {
+        const t = i * Math.PI * 2 / sides;
+        return transform(w * Math.cos(t) / 2, height * Math.sin(t) / 2);
+      });
+    }
+    const rectangle = type === "RECT" || type === "ROUND_RECT";
+    if (!rectangle && type !== "OVAL" && type !== "SLOT") return [];
+    const a = (type === "SLOT" ? Math.max(w, h) : w) / 2;
+    const b = (type === "SLOT" ? w : h) / 2;
+    const r = rectangle ? Math.max(0, Math.min(a, b, corner)) : Math.min(a, b);
+    const points = [];
+    for (let i = 0; i < 4; i++) {
+      const x = (i === 0 || i === 3 ? 1 : -1) * (a - r);
+      const y = (i < 2 ? 1 : -1) * (b - r);
+      for (let j = 0; j <= (r ? 8 : 0); j++) {
+        const t = (i + j / 8) * Math.PI / 2;
+        points.push(transform(x + r * Math.cos(t), y + r * Math.sin(t)));
+      }
+    }
+    return points;
+  }
+  async function polygonContours(polygon, bounds) {
+    const source = polygon.getSource();
+    const contours = [];
+    for (const path of Array.isArray(source[0]) ? source : [source]) {
+      let points = [];
+      const [kind, x, y, w, h, angle = 0, radius = 0] = path;
+      if (kind === "R") {
+        const top = bounds && Math.abs(y - bounds.maxY) < Math.abs(-y - bounds.maxY) ? y : -y;
+        const fromCorner = place(x, top, angle);
+        points = shapePoints(["RECT", w, h, radius], (dx, dy) => fromCorner(dx + w / 2, dy - h / 2));
+      } else if (kind === "CIRCLE") {
+        points = shapePoints(["ROUND", 2 * w], place(x, y, 0));
+      } else {
+        const poly = path === source && polygon.discretize ? polygon : globalThis.eda?.pcb_MathPolygon?.createPolygon?.(path);
+        if (poly?.discretize) points = await poly.discretize({ tolerance: 0.25 });
+        else if (path.every((n) => Number.isFinite(n) || n === "L")) {
+          const coords = path.filter(Number.isFinite);
+          for (let i = 0; i + 1 < coords.length; i += 2) points.push({ x: coords[i], y: coords[i + 1] });
+        }
+      }
+      if (points.length < 3) throw new Error("\u65E0\u6CD5\u8BC6\u522B\u677F\u6846\u6216\u6316\u69FD\u8F6E\u5ED3");
+      if (kind !== "R") {
+        const box = pointsBounds(points);
+        const mid = box.minY + box.maxY;
+        const target = bounds && bounds.minY + bounds.maxY;
+        if (!bounds || Math.abs(mid + target) <= Math.abs(mid - target)) {
+          points = points.map((p) => ({ x: p.x, y: -p.y }));
+        }
+      }
+      contours.push(points);
+    }
+    return contours;
+  }
+  function placeCustomPad(paths, local, box) {
+    const transformed = paths.map((path) => path.map((p) => local(p.x, p.y)));
+    if (!box) return transformed;
+    const error = (contours) => {
+      const bounds = pointsBounds(contours.flat());
+      return ["minX", "minY", "maxX", "maxY"].reduce((sum, k) => sum + Math.abs(bounds[k] - box[k]), 0);
+    };
+    return error(transformed) < error(paths) ? transformed : paths;
+  }
+  async function readBoardFeatures(eda2, layers, pins) {
+    const top = layers.TOP, multi = layers.MULTI ?? 12;
+    const [freePads, vias, cutouts] = await Promise.all([
+      eda2.pcb_PrimitivePad?.getAll() ?? [],
+      eda2.pcb_PrimitiveVia?.getAll() ?? [],
+      eda2.pcb_PrimitiveFill?.getAll(multi) ?? []
+    ]);
+    const features = [];
+    function add(type, id, points) {
+      if (points.length >= 3) features.push({ id, type, points, ...pointsBounds(points) });
+    }
+    const seen = /* @__PURE__ */ new Set();
+    for (const { pad, parentLayer } of [...pins, ...freePads.map((pad2) => ({ pad: pad2 }))]) {
+      const id = pad.getState_PrimitiveId?.();
+      const x = pad.getState_X?.(), y = pad.getState_Y?.();
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const layer = pad.getState_Layer?.() ?? parentLayer;
+      const rotation = pad.getState_Rotation?.() || 0;
+      const local = place(x, y, rotation);
+      const key = [id, x, y, layer].join("/");
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (layer === multi || layer === top && (parentLayer == null || parentLayer === top)) {
+        const special = pad.getState_SpecialPad?.()?.find(([a, b]) => a === top || b === top);
+        const shape = special?.[2] ?? pad.getState_Pad?.();
+        if (shape?.[0] === "POLYGON") {
+          const box = await eda2.pcb_Primitive.getPrimitivesBBox([pad]);
+          const paths = await polygonContours({ getSource: () => shape[1] }, box);
+          placeCustomPad(paths, local, box).forEach((points, i) => add("pad", key + "/" + i, points));
+        } else if (shape) {
+          add("pad", key, shapePoints(shape, local));
+        } else if (eda2.pcb_Primitive?.getPrimitivesBBox) {
+          const box = await eda2.pcb_Primitive.getPrimitivesBBox([pad]);
+          if (box) features.push({ ...box, id: key, type: "pad" });
+        }
+      }
+      const hole = pad.getState_Hole?.();
+      if (hole) {
+        const p = local(pad.getState_HoleOffsetX?.() || 0, pad.getState_HoleOffsetY?.() || 0);
+        const transform = place(p.x, p.y, rotation + (pad.getState_HoleRotation?.() || 0));
+        add(hole[0] === "ROUND" ? "hole" : "slot", key + "/drill", shapePoints(hole, transform));
+      }
+    }
+    for (const via of vias) {
+      if (via.getState_ViaType?.() === 1) continue;
+      add("via", via.getState_PrimitiveId(), shapePoints(
+        ["ROUND", via.getState_HoleDiameter()],
+        place(via.getState_X(), via.getState_Y(), 0)
+      ));
+    }
+    for (const fill of cutouts) {
+      if (fill.getState_Layer() !== multi) continue;
+      const box = await eda2.pcb_Primitive.getPrimitivesBBox([fill]);
+      const paths = await polygonContours(fill.getState_ComplexPolygon(), box);
+      paths.forEach((points, i) => add("slot", fill.getState_PrimitiveId() + "/" + i, points));
+    }
+    return features;
+  }
+
   // iframe/app.mjs
   var SVG_NS = "http://www.w3.org/2000/svg";
   var CONFIG_KEY = "easyedaColor.config.v1";
@@ -400,7 +593,8 @@
     const segments = (raw.outlineSegments || []).map((s) => ({ ...s, a: point(s.a.x, s.a.y), b: point(s.b.x, s.b.y), angle: s.angle === void 0 ? void 0 : -s.angle, radius: s.radius ? s.radius * sx : void 0 }));
     const components = (raw.components || []).map(box);
     const keepouts = (raw.keepouts || raw.components || []).map(box);
-    const manufacturingKeepouts = keepouts;
+    const features = (raw.features || []).map(box);
+    const manufacturingKeepouts = [...features, ...keepouts];
     return {
       version: 1,
       units: "normalized-svg",
@@ -410,8 +604,9 @@
       boardPath: stitchOutline(segments, viewWidth, viewHeight),
       components,
       keepouts,
+      features,
       manufacturingKeepouts,
-      anchors: findAnchors(keepouts, viewWidth, viewHeight),
+      anchors: findAnchors(manufacturingKeepouts, viewWidth, viewHeight),
       transform: { sx, sy, originX: b.minX, originY: b.maxY, flipY: true }
     };
   }
@@ -520,46 +715,52 @@
   async function readEasyEdaScene() {
     if (!globalThis.eda) throw new Error("\u4EC5\u80FD\u5728 EasyEDA Pro \u6269\u5C55 iframe \u4E2D\u8BFB\u53D6 PCB");
     const outlineLayer = getLayer("BOARD_OUTLINE");
-    const readPolylines = async () => {
-      try {
-        return await eda.pcb_PrimitivePolyline?.getAll?.(void 0, outlineLayer) || [];
-      } catch {
-        return [];
-      }
-    };
-    const [lines, arcs, polylines, components] = await Promise.all([
+    const [lines, arcs, polylines] = await Promise.all([
       eda.pcb_PrimitiveLine.getAll(void 0, outlineLayer),
       eda.pcb_PrimitiveArc.getAll(void 0, outlineLayer),
-      readPolylines(),
-      eda.pcb_PrimitiveComponent.getAll()
+      eda.pcb_PrimitivePolyline?.getAll?.(void 0, outlineLayer) ?? []
     ]);
     const outline = [...lines, ...arcs, ...polylines];
     const outlineBox = outline.length ? await eda.pcb_Primitive.getPrimitivesBBox(outline) : void 0;
-    const compBoxes = [];
+    const polylineOutlines = [];
+    for (const p of polylines) {
+      const polygon = p.getState_Polygon(), source = polygon.getSource();
+      const bounds = outline.length === 1 ? outlineBox : await eda.pcb_Primitive.getPrimitivesBBox([p]);
+      if (source[0] === "R") {
+        const rect = [...source];
+        if (!bounds || Math.abs(-rect[2] - bounds.maxY) < Math.abs(rect[2] - bounds.maxY)) rect[2] *= -1;
+        polylineOutlines.push(polygonSourceOutline(rect));
+      } else {
+        for (const points of await polygonContours(polygon, bounds)) {
+          polylineOutlines.push({ segments: closedPointSegments(points), bounds: pointsBounds(points) });
+        }
+      }
+    }
+    const exactPolylineBounds = polylineOutlines.map((o) => o.bounds).filter(Boolean);
+    let boardBounds = !lines.length && !arcs.length && exactPolylineBounds.length ? { minX: Math.min(...exactPolylineBounds.map((b) => b.minX)), minY: Math.min(...exactPolylineBounds.map((b) => b.minY)), maxX: Math.max(...exactPolylineBounds.map((b) => b.maxX)), maxY: Math.max(...exactPolylineBounds.map((b) => b.maxY)) } : outlineBox;
+    const topLayer = getLayer("TOP");
+    const components = await eda.pcb_PrimitiveComponent.getAll();
+    const topBoxes = [], fallbackBoxes = [], boardPins = [];
     for (const comp of components) {
+      const parentLayer = comp.getState_Layer(), onTop = parentLayer === topLayer;
+      const id = comp.getState_PrimitiveId();
+      const pins = await (comp.getAllPins?.() ?? eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id)) || [];
+      for (const pad of pins) boardPins.push({ pad, parentLayer });
+      if (boardBounds && !onTop) continue;
       const designator = String(comp.getState_Designator?.() || "");
       const name = String(comp.getState_Name?.() || comp.getState_Component?.()?.name || "");
       const category = componentCategory(designator, name);
-      const id = comp.getState_PrimitiveId();
       const b = await eda.pcb_Primitive.getPrimitivesBBox([comp]).catch(() => void 0);
       if (!b) continue;
-      const pins = await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(() => void 0);
-      const pinBox = pins?.length ? await eda.pcb_Primitive.getPrimitivesBBox(pins).catch(() => void 0) : void 0;
+      const pinBox = pins.length ? await eda.pcb_Primitive.getPrimitivesBBox(pins).catch(() => void 0) : void 0;
       const base = chooseComponentBox(b, pinBox, category), pinPoints = (pins || []).map((p) => ({ x: Number(p.getState_X?.()), y: Number(p.getState_Y?.()) })).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
       const region = componentRegion(base, pinPoints, category, { x: Number(comp.getState_X?.()), y: Number(comp.getState_Y?.()) }, Number(comp.getState_Rotation?.()) || 0);
-      compBoxes.push({ ...region, id, designator, name, category, type: "component" });
+      if (!boardBounds) fallbackBoxes.push(region);
+      if (onTop) topBoxes.push({ ...region, id, designator, name, category, type: "component" });
     }
-    const polylineOutlines = polylines.map((p) => {
-      try {
-        return polygonSourceOutline(p.getState_Polygon().getSource());
-      } catch {
-        return { segments: [], bounds: void 0 };
-      }
-    });
-    const exactPolylineBounds = polylineOutlines.map((o) => o.bounds).filter(Boolean);
-    let boardBounds = !lines.length && !arcs.length && exactPolylineBounds.length ? { minX: Math.min(...exactPolylineBounds.map((b) => b.minX)), minY: Math.min(...exactPolylineBounds.map((b) => b.minY)), maxX: Math.max(...exactPolylineBounds.map((b) => b.maxX)), maxY: Math.max(...exactPolylineBounds.map((b) => b.maxY)) } : outlineBox;
+    const features = await readBoardFeatures(eda, globalThis.EPCB_LayerId, boardPins);
     if (!boardBounds) {
-      const all = [...compBoxes];
+      const all = [...fallbackBoxes, ...features];
       if (!all.length) throw new Error("\u5F53\u524D PCB \u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u677F\u6846\u6216\u5668\u4EF6");
       boardBounds = inflateBox({ minX: Math.min(...all.map((x) => x.minX)), minY: Math.min(...all.map((x) => x.minY)), maxX: Math.max(...all.map((x) => x.maxX)), maxY: Math.max(...all.map((x) => x.maxY)) }, 100);
     }
@@ -574,7 +775,7 @@
       })
     ];
     polylineOutlines.forEach((outline2) => outlineSegments.push(...outline2.segments));
-    return normalizeScene({ boardBounds, outlineSegments, components: compBoxes, keepouts: compBoxes });
+    return normalizeScene({ boardBounds, outlineSegments, components: topBoxes, features });
   }
   function demoScene() {
     const raw = { boardBounds: { minX: 0, minY: 0, maxX: 1600, maxY: 900 }, outlineSegments: [
@@ -592,7 +793,8 @@
       { id: "D1", designator: "D1", name: "RGB LED", category: "led", type: "component", minX: 1260, minY: 160, maxX: 1400, maxY: 300 },
       { id: "SW1", designator: "SW1", name: "BOOT", category: "button", type: "component", minX: 1240, minY: 650, maxX: 1440, maxY: 810 }
     ], keepouts: [] };
-    raw.keepouts = [...raw.components, { id: "H1", type: "mounting-hole", minX: 90, minY: 80, maxX: 190, maxY: 180 }, { id: "H2", type: "mounting-hole", minX: 1410, minY: 720, maxX: 1510, maxY: 820 }];
+    raw.keepouts = raw.components;
+    raw.features = [{ id: "H1", type: "hole", minX: 90, minY: 80, maxX: 190, maxY: 180 }, { id: "H2", type: "hole", minX: 1410, minY: 720, maxX: 1510, maxY: 820 }];
     return normalizeScene(raw);
   }
   function compactScene(scene) {
@@ -690,15 +892,22 @@
       return { id: p.id, role: p.role, bbox: b, hits: hits.map((h) => h.id), ratio: Math.min(1, overlap / area) };
     });
   }
+  function maskSpacing(scene, flux) {
+    const unitsPerMm = scene.transform.sx / 0.0254;
+    return flux ? { edge: 0.4 * unitsPerMm, gap: 0.35 * unitsPerMm } : { edge: Math.max(2, scene.viewBox.width * 6e-3), gap: 0 };
+  }
   function createSvg(scene, spec, options2 = {}) {
     const { width, height } = scene.viewBox;
     const svg = el("svg", { viewBox: `0 0 ${width} ${height}`, "data-kind": "easyeda-color-artwork" });
     const defs = el("defs");
     const mask = el("mask", { id: "manufacturing-mask", maskUnits: "userSpaceOnUse", x: 0, y: 0, width, height });
-    mask.append(el("path", { d: scene.boardPath, fill: "white", stroke: "black", "stroke-width": Math.max(4, width * 0.012), "fill-rule": "evenodd" }));
+    const { edge, gap } = maskSpacing(scene, spec?.model?.source === "flux");
+    mask.append(el("path", { d: scene.boardPath, fill: "white", stroke: "black", "stroke-width": edge * 2, "fill-rule": "evenodd" }));
     const regionElement = (region, attrs = {}) => region.points?.length ? el("polygon", { points: regionPoints(region).map((p) => `${p.x},${p.y}`).join(" "), ...attrs }) : el("rect", { x: region.minX, y: region.minY, width: region.maxX - region.minX, height: region.maxY - region.minY, rx: Math.min(8, (region.maxX - region.minX) / 4), ...attrs });
-    const activeKeepouts = spec?.kind === "raster" ? [] : scene.keepouts;
-    activeKeepouts.forEach((k) => mask.append(regionElement(k, { fill: "black" })));
+    if (spec?.kind !== "raster" || options2.rasterView !== "raw") {
+      const regions = spec?.kind === "raster" && !spec.avoidKeepouts ? scene.features : scene.manufacturingKeepouts;
+      regions.forEach((k) => mask.append(regionElement(k, { fill: "black", stroke: "black", "stroke-width": 2 * gap, "stroke-linejoin": "round" })));
+    }
     defs.append(mask);
     svg.append(defs);
     svg.append(el("path", { d: scene.boardPath, fill: options2.transparent ? "none" : spec?.background || "#14202b", stroke: options2.transparent ? "none" : "#4c6378", "stroke-width": 2, "fill-rule": "evenodd" }));
@@ -726,7 +935,7 @@
     comps.style.display = options2.showComponents === false ? "none" : "";
     svg.append(comps);
     const keeps = el("g", { "data-layer": "keepouts" });
-    scene.keepouts.forEach((k) => keeps.append(regionElement(k, { class: "keepout" })));
+    scene.manufacturingKeepouts.forEach((k) => keeps.append(regionElement(k, { class: "keepout", "data-type": k.type })));
     keeps.style.display = options2.showKeepouts === false ? "none" : "";
     svg.append(keeps);
     return svg;
@@ -807,29 +1016,32 @@
     } else if (state.raster) {
       $("pathList").replaceChildren();
       $("pathEditor").hidden = true;
-      const layout = state.raster.imageLayout ? `
-UNet \u5185\u6838 ${state.raster.unetKernelLayout || "unknown"} \xB7 VAE ${state.raster.vaeBackend || "unknown"} \xB7 ${state.raster.vaeDecodeMode || "unknown"} \xB7 \u8F93\u51FA ${state.raster.declaredImageLayout || "unknown"} \u2192 ${state.raster.imageLayout}` : "";
-      const scheduler = state.raster.scheduler ? `
-\u8C03\u5EA6\u5668 ${state.raster.scheduler}` : "";
-      const conditioning = state.raster.conditioningDelta !== void 0 ? `
-\u63D0\u793A\u8BCD\u6761\u4EF6\u5DEE ${state.raster.conditioningDelta.toFixed(5)} \xB7 ${state.raster.differingTokenCount} \u4E2A\u5DEE\u5F02 token` : "";
-      const constraint = state.raster.constraintMode ? `
-\u7EA6\u675F ${state.raster.constraintMode} \xB7 latent \u5F00\u653E\u7387 ${Math.round((state.raster.latentSafeRatio ?? 1) * 100)}%` : "";
-      const avoidance = state.raster.backend === "cloud" ? "\u4E91\u7AEF\u56FE\u50CF\u6309\u63D0\u793A\u8BCD\u751F\u6210\uFF0C\u672A\u8F93\u5165 BBOX \u8499\u7248" : state.raster.avoidKeepouts ? `\u5DF2\u5C06 SVG \u7684 ${state.scene.keepouts.length} \u4E2A\u5668\u4EF6\u6846\u4F5C\u4E3A Inpainting \u80CC\u666F\u6761\u4EF6\u8F93\u5165\uFF1B\u8BF7\u68C0\u67E5\u539F\u56FE\u4E2D\u7684\u4FDD\u7559\u6548\u679C` : "\u672A\u542F\u7528 BBOX \u7559\u767D";
-      $("diagnostics").textContent = `${state.raster.backend === "cloud" ? "\u4E91\u7AEF\u56FE\u50CF" : "\u672C\u5730 ONNX"} \u6805\u683C\u4F5C\u54C1
-\u6A21\u578B ${state.raster.model.id}
-revision ${state.raster.model.revision}
-\u540E\u7AEF ${state.raster.backend} \xB7 ${state.raster.steps} \u6B65 \xB7 seed ${state.raster.seed}${layout}${scheduler}${conditioning}${constraint}
-
-${avoidance}\uFF1B\u710A\u76D8\u548C\u8FC7\u5B54\u4E0D\u53C2\u4E0E\u7EA6\u675F\u3002`;
+      const r = state.raster;
+      const lines = [
+        `${r.backend === "cloud" ? "\u4E91\u7AEF\u56FE\u50CF" : "\u672C\u5730 ONNX"} \u6805\u683C\u4F5C\u54C1`,
+        `\u6A21\u578B ${r.model.id}`,
+        `revision ${r.model.revision}`,
+        `\u540E\u7AEF ${r.backend} \xB7 ${r.steps} \u6B65 \xB7 seed ${r.seed}`
+      ];
+      if (r.imageLayout) lines.push(`UNet \u5185\u6838 ${r.unetKernelLayout || "unknown"} \xB7 VAE ${r.vaeBackend || "unknown"} \xB7 ${r.vaeDecodeMode || "unknown"} \xB7 \u8F93\u51FA ${r.declaredImageLayout || "unknown"} \u2192 ${r.imageLayout}`);
+      if (r.scheduler) lines.push(`\u8C03\u5EA6\u5668 ${r.scheduler}`);
+      if (r.conditioningDelta !== void 0) lines.push(`\u63D0\u793A\u8BCD\u6761\u4EF6\u5DEE ${r.conditioningDelta.toFixed(5)} \xB7 ${r.differingTokenCount} \u4E2A\u5DEE\u5F02 token`);
+      if (r.constraintMode) lines.push(`\u7EA6\u675F ${r.constraintMode} \xB7 latent \u5F00\u653E\u7387 ${Math.round((r.latentSafeRatio ?? 1) * 100)}%`);
+      if (r.processing?.focus) {
+        const [x, y] = r.processing.focus;
+        lines.push(`\u6784\u56FE\u5EFA\u8BAE\u4F4D\u7F6E \xB7 \u8DDD\u5DE6 ${Math.round(100 * x)}% \xB7 \u8DDD\u4E0A ${Math.round(100 * y)}%`);
+      }
+      lines.push("", r.avoidKeepouts ? "\u6309\u677F\u6846\u3001\u710A\u76D8\u3001\u5B54\u69FD\u548C\u9876\u5C42\u5668\u4EF6\u4F4D\u7F6E\u751F\u6210\u3002" : "\u6309\u677F\u6846\u3001\u710A\u76D8\u548C\u5B54\u69FD\u88C1\u526A\u3002");
+      $("diagnostics").textContent = lines.join("\n");
     } else {
       $("pathList").replaceChildren();
       $("diagnostics").textContent = "\u5C1A\u672A\u751F\u6210";
     }
-    $("sceneStats").textContent = `\u677F\u9762 ${Math.round(state.scene.sourceBounds.maxX - state.scene.sourceBounds.minX)} \xD7 ${Math.round(state.scene.sourceBounds.maxY - state.scene.sourceBounds.minY)} mil
-\u5668\u4EF6\u6846 ${state.scene.components.length}
-\u6709\u6548\u7981\u533A ${state.scene.keepouts.length}\uFF08\u4EC5 SVG \u53EF\u89C1\u533A\u57DF\uFF09
-\u951A\u70B9 ${state.scene.anchors.map((a) => a.name).join("\u3001")}`;
+    const scene = state.scene, count = (type) => scene.features.filter((f) => f.type === type).length;
+    $("sceneStats").textContent = `\u677F\u9762 ${Math.round(scene.sourceBounds.maxX - scene.sourceBounds.minX)} \xD7 ${Math.round(scene.sourceBounds.maxY - scene.sourceBounds.minY)} mil
+\u9876\u5C42\u5668\u4EF6 ${scene.components.length} \xB7 \u710A\u76D8 ${count("pad")}
+\u94BB\u5B54 ${count("hole")} \xB7 \u8FC7\u5B54 ${count("via")} \xB7 \u69FD ${count("slot")}
+\u951A\u70B9 ${scene.anchors.map((a) => a.name).join("\u3001")}`;
   }
   function diagnosticText(report) {
     const hit = report.filter((r) => r.hits.length);
@@ -897,36 +1109,37 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       if (!useDemo) $("emptyState").style.display = "flex";
     }
   }
-  function createManufacturingMask(scene, size = 512, avoidKeepouts = true) {
+  function createManufacturingMask(scene, size = 512, avoidKeepouts = true, flux = false) {
     const canvas = document.createElement("canvas");
-    canvas.width = size;
-    canvas.height = size;
+    canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
     const scale = Math.min(size / scene.viewBox.width, size / scene.viewBox.height);
-    const drawWidth = scene.viewBox.width * scale, drawHeight = scene.viewBox.height * scale, offsetX = (size - drawWidth) / 2, offsetY = (size - drawHeight) / 2;
+    const drawWidth = scene.viewBox.width * scale, drawHeight = scene.viewBox.height * scale;
+    const offsetX = (size - drawWidth) / 2, offsetY = (size - drawHeight) / 2;
+    const { edge, gap } = maskSpacing(scene, flux);
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, size, size);
-    ctx.save();
     ctx.translate(offsetX, offsetY);
     ctx.scale(scale, scale);
     ctx.fillStyle = "#fff";
     ctx.strokeStyle = "#000";
-    ctx.lineWidth = Math.max(4, scene.viewBox.width * 0.012);
+    ctx.lineJoin = "round";
+    ctx.lineWidth = edge * 2;
     const board = new Path2D(scene.boardPath);
     ctx.fill(board, "evenodd");
     ctx.stroke(board);
     ctx.fillStyle = "#000";
-    (avoidKeepouts ? scene.keepouts : []).forEach((k) => {
-      const points = regionPoints(k);
+    ctx.lineWidth = Math.max(2 * gap, 1 / scale);
+    for (const region of avoidKeepouts ? scene.manufacturingKeepouts : scene.features) {
+      const points = regionPoints(region);
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
-      points.slice(1).forEach((p) => ctx.lineTo(p.x, p.y));
+      for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
       ctx.closePath();
       ctx.fill();
-    });
-    ctx.restore();
-    const pixels = ctx.getImageData(0, 0, size, size).data;
-    const mask = rgbaPixelsToMask(pixels, size * size);
+      if (gap || region.type !== "component") ctx.stroke();
+    }
+    const mask = rgbaPixelsToMask(ctx.getImageData(0, 0, size, size).data, size * size);
     return { mask, mapping: { offsetX, offsetY, drawWidth, drawHeight, scale } };
   }
   async function sceneImage(withArtwork = false) {
@@ -1066,52 +1279,113 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     }
     return { type: "remote", mirror: config.modelMirror || DEFAULT_CONFIG.modelMirror, manifest: config.resolvedManifest };
   }
-  async function ensureLocalModel(config) {
+  async function ensureLocalModel(config, verify = false) {
+    const { signal } = state.controller;
+    config.resolvedManifest = await selectedModel(config);
+    signal.throwIfAborted();
     if (config.localModelSource === "imported") {
-      config.resolvedManifest = await selectedModel(config);
+      if (config.resolvedManifest.pipeline === "flux") {
+        const cached = await globalThis.EdaLocalOnnx.defaultModelStatus(config.resolvedManifest);
+        signal.throwIfAborted();
+        if (!cached.complete) throw new Error("FLUX.2 \u7F13\u5B58\u4E0D\u5B8C\u6574\uFF0C\u8BF7\u91CD\u65B0\u5BFC\u5165\u6A21\u578B\u76EE\u5F55");
+      }
       return;
     }
-    config.resolvedManifest = await selectedModel(config);
-    const cached = await globalThis.EdaLocalOnnx.defaultModelStatus(config.resolvedManifest);
-    if (cached.complete) return;
+    if (!verify) {
+      const cached = await globalThis.EdaLocalOnnx.defaultModelStatus(config.resolvedManifest);
+      signal.throwIfAborted();
+      if (cached.complete) return;
+    }
+    ++modelStatusRevision;
     status("\u6B63\u5728\u4E0B\u8F7D\u5E76\u6821\u9A8C\u6A21\u578B\uFF0C\u53EF\u968F\u65F6\u53D6\u6D88\u2026");
-    state.localBusy = true;
     await globalThis.EdaLocalOnnx.downloadDefaultModel(config.modelMirror, (p) => {
       $("modelStatus").textContent = progressText(p);
     }, config.resolvedManifest);
     await refreshModelStatus();
+    signal.throwIfAborted();
+  }
+  async function generateFluxArtwork(config, signal) {
+    const prompt = $("themePrompt").value.trim();
+    if (!prompt) throw new Error("\u8BF7\u586B\u5199\u4E3B\u9898\u63D0\u793A");
+    const output = createManufacturingMask(state.scene, 512, true, true);
+    const board = fluxMask(output);
+    await ensureLocalModel(config);
+    signal.throwIfAborted();
+    ++modelStatusRevision;
+    $("modelProgress").removeAttribute("value");
+    $("modelStatus").textContent = "\u6B63\u5728\u52A0\u8F7D FLUX.2\u2026";
+    status("\u6B63\u5728\u6D4F\u89C8\u5668\u4E2D\u751F\u6210 FLUX.2 \u4E1D\u5370\u2026");
+    try {
+      const result = await globalThis.EdaLocalOnnx.generateFlux({
+        prompt,
+        seed: config.localSeed,
+        backend: config.localBackend,
+        source: localSource(config),
+        ...board,
+        onProgress: (p) => {
+          const message = progressText(p);
+          if (p.phase === "load" && p.total) $("modelProgress").value = p.loaded / p.total;
+          $("modelStatus").textContent = message;
+          status(message);
+        }
+      });
+      signal.throwIfAborted();
+      const raster = fluxRaster(result, output, config.resolvedManifest);
+      state.manufacturingMask = output;
+      $("modelProgress").value = 1;
+      $("modelStatus").textContent = "FLUX.2 Klein 4B \xB7 " + result.backend + " \xB7 " + result.steps + " \u6B65";
+      return raster;
+    } catch (e) {
+      $("modelProgress").value = 0;
+      $("modelStatus").textContent = signal.aborted ? "\u5DF2\u53D6\u6D88\u751F\u6210" : e.message;
+      signal.throwIfAborted();
+      throw e;
+    }
+  }
+  async function generateSdArtwork(config) {
+    await ensureLocalModel(config);
+    state.controller.signal.throwIfAborted();
+    config.avoidKeepouts = config.avoidKeepouts && globalThis.EdaLocalOnnx.isInpainting(config.resolvedManifest);
+    const outputPkg = createManufacturingMask(state.scene, 512, config.avoidKeepouts);
+    state.manufacturingMask = outputPkg;
+    const prompt = localPrompt($("themePrompt").value);
+    status(prompt.hasUnsupportedChinese ? "\u6B63\u5728\u672C\u5730\u751F\u6210\uFF1B\u672C\u5730\u6A21\u578B\u4E0D\u7406\u89E3\u7684\u4E2D\u6587\u8BCD\u53EF\u80FD\u88AB\u5FFD\u7565\uFF0C\u5EFA\u8BAE\u6539\u7528\u82F1\u6587\u2026" : "\u6B63\u5728\u672C\u5730\u751F\u6210\uFF1BPCB \u6570\u636E\u4E0D\u4F1A\u79BB\u5F00\u8BBE\u5907\u2026");
+    const result = await globalThis.EdaLocalOnnx.generateLocal({ prompt: prompt.text, negativePrompt: "text, letters, typography, thin parallel lines, vertical stripes, barcode, hatching, crosshatch, grid, checkerboard, mosaic, tiled pattern, repeating texture, scanlines, glitch, noise, malformed, blurry", seed: config.localSeed, steps: config.localSteps, guidance: config.localGuidance, backend: config.localBackend, avoidKeepouts: config.avoidKeepouts, source: localSource(config), mask: outputPkg.mask, onProgress: (p) => status(progressText(p)) });
+    const process = processingOptions();
+    const processedDataUrl = globalThis.EdaLocalOnnx.processLocalRaster(result.rgba, outputPkg.mask, process);
+    return { kind: "raster", title: "Local ONNX Artwork", rawDataUrl: result.rawDataUrl, processedDataUrl, rawRgba: result.rgba, mask: outputPkg.mask, mapping: outputPkg.mapping, avoidKeepouts: config.avoidKeepouts, seed: result.seed, steps: result.steps, backend: result.backend, unetKernelLayout: result.unetKernelLayout, vaeBackend: result.vaeBackend, vaeDecodeMode: result.vaeDecodeMode, imageLayout: result.imageLayout, declaredImageLayout: result.declaredImageLayout, scheduler: result.scheduler, conditioningDelta: result.conditioningDelta, differingTokenCount: result.differingTokenCount, latentSafeRatio: result.latentSafeRatio, constraintMode: result.constraintMode, processing: process, model: { id: config.localModelSource === "imported" ? config.importedModel : config.resolvedManifest.id, revision: config.localModelSource === "imported" ? "imported" : config.resolvedManifest.revision, source: config.localModelSource } };
   }
   async function generateLocalArtwork() {
-    if (!state.scene) return;
-    if (!globalThis.EdaLocalOnnx) throw new Error("\u672C\u5730\u63A8\u7406\u6A21\u5757\u672A\u52A0\u8F7D");
-    const config = currentConfig();
-    if (currentArtwork()) pushHistory();
+    if (!state.scene || state.localBusy) return;
+    const config = currentConfig(), flux = isFluxPreset(config);
     $("generateBtn").disabled = true;
     $("cancelBtn").disabled = false;
     state.localBusy = true;
     state.controller = new AbortController();
+    if (flux) {
+      $("scanBtn").disabled = $("demoBtn").disabled = true;
+      $("localSettings").closest("aside").inert = true;
+    }
     try {
-      await ensureLocalModel(config);
+      if (!globalThis.EdaLocalOnnx) throw new Error("\u672C\u5730\u63A8\u7406\u6A21\u5757\u672A\u52A0\u8F7D");
+      const result = flux ? await generateFluxArtwork(config, state.controller.signal) : await generateSdArtwork(config);
       state.controller.signal.throwIfAborted();
-      config.avoidKeepouts = config.avoidKeepouts && globalThis.EdaLocalOnnx.isInpainting(config.resolvedManifest);
-      const constraintPkg = createManufacturingMask(state.scene, 512, config.avoidKeepouts);
-      const outputPkg = createManufacturingMask(state.scene, 512, false);
-      state.manufacturingMask = outputPkg;
-      const prompt = localPrompt($("themePrompt").value);
-      status(prompt.hasUnsupportedChinese ? "\u6B63\u5728\u672C\u5730\u751F\u6210\uFF1B\u672C\u5730\u6A21\u578B\u4E0D\u7406\u89E3\u7684\u4E2D\u6587\u8BCD\u53EF\u80FD\u88AB\u5FFD\u7565\uFF0C\u5EFA\u8BAE\u6539\u7528\u82F1\u6587\u2026" : "\u6B63\u5728\u672C\u5730\u751F\u6210\uFF1BPCB \u6570\u636E\u4E0D\u4F1A\u79BB\u5F00\u8BBE\u5907\u2026");
-      const result = await globalThis.EdaLocalOnnx.generateLocal({ prompt: prompt.text, negativePrompt: "text, letters, typography, thin parallel lines, vertical stripes, barcode, hatching, crosshatch, grid, checkerboard, mosaic, tiled pattern, repeating texture, scanlines, glitch, noise, malformed, blurry", seed: config.localSeed, steps: config.localSteps, guidance: config.localGuidance, backend: config.localBackend, avoidKeepouts: config.avoidKeepouts, source: localSource(config), mask: constraintPkg.mask, onProgress: (p) => status(progressText(p)) });
-      const process = processingOptions();
-      const processedDataUrl = globalThis.EdaLocalOnnx.processLocalRaster(result.rgba, outputPkg.mask, process);
-      state.raster = { kind: "raster", title: "Local ONNX Artwork", rawDataUrl: result.rawDataUrl, processedDataUrl, rawRgba: result.rgba, mask: outputPkg.mask, mapping: outputPkg.mapping, avoidKeepouts: config.avoidKeepouts, seed: result.seed, steps: result.steps, backend: result.backend, unetKernelLayout: result.unetKernelLayout, vaeBackend: result.vaeBackend, vaeDecodeMode: result.vaeDecodeMode, imageLayout: result.imageLayout, declaredImageLayout: result.declaredImageLayout, scheduler: result.scheduler, conditioningDelta: result.conditioningDelta, differingTokenCount: result.differingTokenCount, latentSafeRatio: result.latentSafeRatio, constraintMode: result.constraintMode, processing: process, model: { id: config.localModelSource === "imported" ? config.importedModel : config.resolvedManifest.id, revision: config.localModelSource === "imported" ? "imported" : config.resolvedManifest.revision, source: config.localModelSource } };
+      pushHistory();
+      state.raster = result;
       state.spec = null;
-      localStorage.setItem("easyedaColor.recentArtwork.v1", JSON.stringify({ kind: "raster", seed: result.seed, steps: result.steps, backend: result.backend, model: state.raster.model, createdAt: (/* @__PURE__ */ new Date()).toISOString() }));
-      $("reprocessBtn").disabled = false;
+      state.selected = null;
+      $("reprocessBtn").disabled = flux;
       $("applyBtn").disabled = false;
       render();
+      localStorage.setItem("easyedaColor.recentArtwork.v1", JSON.stringify({ kind: "raster", seed: result.seed, steps: result.steps, backend: result.backend, model: result.model, createdAt: (/* @__PURE__ */ new Date()).toISOString() }));
       status(`\u672C\u5730\u751F\u6210\u5B8C\u6210\uFF1A${result.backend} \xB7 ${result.steps} \u6B65 \xB7 seed ${result.seed}`);
     } catch (e) {
-      status(e.name === "AbortError" ? `\u672C\u5730\u751F\u6210\u5DF2\u53D6\u6D88\uFF0C\u4E0A\u4E00\u6709\u6548\u7248\u672C\u5DF2\u4FDD\u7559` : `\u672C\u5730\u751F\u6210\u5931\u8D25\uFF1A${e.message}\u3002\u53EF\u5207\u6362\u4E91\u7AEF\u6A21\u578B\uFF0C\u4E0A\u4E00\u4F5C\u54C1\u672A\u4E22\u5931\u3002`);
+      status(e.name === "AbortError" ? "\u672C\u5730\u751F\u6210\u5DF2\u53D6\u6D88\uFF0C\u4E0A\u4E00\u4F5C\u54C1\u5DF2\u4FDD\u7559" : `\u672C\u5730\u751F\u6210\u5931\u8D25\uFF1A${e.message}\u3002\u4E0A\u4E00\u4F5C\u54C1\u5DF2\u4FDD\u7559\u3002`);
     } finally {
+      if (flux) {
+        $("scanBtn").disabled = $("demoBtn").disabled = false;
+        $("localSettings").closest("aside").inert = false;
+      }
       state.controller = null;
       state.localBusy = false;
       $("generateBtn").disabled = false;
@@ -1119,7 +1393,7 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     }
   }
   function reprocessRaster() {
-    if (!state.raster) return;
+    if (!state.raster || state.raster.model.source === "flux") return;
     pushHistory();
     const process = processingOptions();
     state.raster.processedDataUrl = globalThis.EdaLocalOnnx.processLocalRaster(state.raster.rawRgba, state.raster.mask, process);
@@ -1156,6 +1430,7 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     }
   }
   async function generate() {
+    if (state.localBusy) return;
     if (currentConfig().artworkStyle === "rainbow-circuit") return generateCircuit();
     return currentConfig().engine === "local" ? generateLocalArtwork() : currentConfig().cloudModelSource === "image" ? generateCloudImage() : generateCloud();
   }
@@ -1259,23 +1534,24 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     };
   }
   function formatBytes(value) {
-    return value >= 1024 ** 3 ? `${(value / 1024 ** 3).toFixed(2)} GB` : `${(value / 1024 ** 2).toFixed(1)} MB`;
+    return value >= 1e9 ? `${(value / 1e9).toFixed(2)} GB` : `${(value / 1e6).toFixed(1)} MB`;
   }
   async function refreshImportedModels() {
     const records = globalThis.EdaLocalOnnx?.listImportedModels?.() || [];
-    const selected = $("importedModel").value || currentConfig().importedModel;
-    $("importedModel").replaceChildren(...records.map((record) => {
+    const select = $("importedModel"), selected = select.value;
+    select.replaceChildren(...records.map((record) => {
       const option = document.createElement("option");
       option.value = record.id;
+      option.dataset.pipeline = record.manifest?.pipeline || "";
       option.textContent = `${record.name} \xB7 ${formatBytes(record.size)}`;
       return option;
     }));
-    if (records.some((r) => r.id === selected)) $("importedModel").value = selected;
+    if (records.some((r) => r.id === selected)) select.value = selected;
     if (!records.length) {
       const option = document.createElement("option");
       option.value = "";
       option.textContent = "\u5C1A\u672A\u5BFC\u5165";
-      $("importedModel").append(option);
+      select.append(option);
     }
   }
   var modelStatusRevision = 0;
@@ -1283,6 +1559,7 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     if (!globalThis.EdaLocalOnnx) return;
     const revision = ++modelStatusRevision;
     const config = currentConfig();
+    syncSettings(config, $);
     if (config.localModelSource === "imported") {
       const record = globalThis.EdaLocalOnnx.listImportedModels().find((r) => r.id === config.importedModel);
       $("modelProgress").value = record ? 1 : 0;
@@ -1300,47 +1577,59 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     $("modelProgress").value = value.total ? value.cached / value.total : 0;
     $("modelStatus").textContent = `${manifest.displayName} \xB7 ${value.complete ? "\u5DF2\u7F13\u5B58" : "\u5DF2\u7F13\u5B58 " + formatBytes(value.cached) + " /"} ${formatBytes(value.total)}`;
   }
-  async function downloadModel() {
-    const config = currentConfig();
+  async function transferModel(transfer) {
+    if (state.localBusy) return;
     state.controller = new AbortController();
-    $("downloadModelBtn").disabled = true;
-    $("cancelBtn").disabled = false;
     state.localBusy = true;
+    $("localSettings").inert = true;
+    $("generateBtn").disabled = true;
+    $("cancelBtn").disabled = false;
     try {
-      config.resolvedManifest = await selectedModel(config);
-      state.controller.signal.throwIfAborted();
-      await globalThis.EdaLocalOnnx.downloadDefaultModel(config.modelMirror, (p) => {
-        $("modelStatus").textContent = progressText(p);
-      }, config.resolvedManifest);
-      await refreshModelStatus();
-      status("\u6A21\u578B\u4E0B\u8F7D\u548C SHA-256 \u6821\u9A8C\u5B8C\u6210\uFF0C\u53EF\u79BB\u7EBF\u751F\u6210");
-    } catch (e) {
-      status(`\u6A21\u578B\u4E0B\u8F7D\u5931\u8D25\u6216\u5DF2\u53D6\u6D88\uFF1A${e.message}`);
+      await transfer(state.controller.signal);
     } finally {
       state.controller = null;
       state.localBusy = false;
-      $("downloadModelBtn").disabled = false;
+      $("localSettings").inert = false;
+      $("generateBtn").disabled = false;
       $("cancelBtn").disabled = true;
+    }
+  }
+  async function downloadModel() {
+    try {
+      await transferModel(async () => {
+        await ensureLocalModel(currentConfig(), true);
+        status("\u6A21\u578B\u4E0B\u8F7D\u548C SHA-256 \u6821\u9A8C\u5B8C\u6210\uFF0C\u53EF\u79BB\u7EBF\u751F\u6210");
+      });
+    } catch (e) {
+      status(e.name === "AbortError" ? "\u5DF2\u53D6\u6D88\u4E0B\u8F7D\uFF0C\u5DF2\u7F13\u5B58\u6587\u4EF6\u53EF\u7EE7\u7EED\u4F7F\u7528" : `\u6A21\u578B\u4E0B\u8F7D\u5931\u8D25\uFF1A${e.message}`);
+      await refreshModelStatus().catch((error) => {
+        $("modelStatus").textContent = error.message;
+      });
     }
   }
   async function importModel(event) {
     const files = event.target.files;
     if (!files?.length) return;
-    $("modelProgress").value = 0;
-    status("\u6B63\u5728\u5BFC\u5165\u5E76\u6821\u9A8C\u6A21\u578B\u76EE\u5F55\u2026");
     try {
-      const record = await globalThis.EdaLocalOnnx.importModelFolder(files, (p) => {
-        $("modelStatus").textContent = progressText(p);
+      await transferModel(async (signal) => {
+        ++modelStatusRevision;
+        $("modelProgress").value = 0;
+        status("\u6B63\u5728\u5BFC\u5165\u5E76\u6821\u9A8C\u6A21\u578B\u76EE\u5F55\u2026");
+        const record = await globalThis.EdaLocalOnnx.importModelFolder(files, (p) => {
+          $("modelStatus").textContent = progressText(p);
+        }, signal);
+        await refreshImportedModels();
+        $("importedModel").value = record.id;
+        $("localModelSource").value = "imported";
+        status(`\u5DF2\u5BFC\u5165 ${record.name}\uFF08${formatBytes(record.size)}\uFF09`);
       });
-      await refreshImportedModels();
-      $("importedModel").value = record.id;
-      $("localModelSource").value = "imported";
-      syncSettings(currentConfig(), $);
-      status(`\u5DF2\u5BFC\u5165 ${record.name}\uFF08${formatBytes(record.size)}\uFF09`);
     } catch (e) {
-      status(`\u5BFC\u5165\u5931\u8D25\uFF1A${e.message}`);
+      status(e.name === "AbortError" ? "\u5DF2\u53D6\u6D88\u5BFC\u5165" : `\u5BFC\u5165\u5931\u8D25\uFF1A${e.message}`);
     } finally {
       event.target.value = "";
+      await refreshModelStatus().catch((error) => {
+        $("modelStatus").textContent = error.message;
+      });
     }
   }
   async function deleteModel() {
@@ -1351,6 +1640,7 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     }
     await globalThis.EdaLocalOnnx.deleteImportedModel(id);
     await refreshImportedModels();
+    await refreshModelStatus();
     status("\u5DF2\u5220\u9664\u6240\u9009\u5BFC\u5165\u6A21\u578B\u53CA\u5176\u4E13\u7528\u7F13\u5B58");
   }
   async function init() {

@@ -1,3 +1,4 @@
+import { FLUX_MODEL_MANIFEST } from './flux-model';
 import { DEFAULT_MODEL_MANIFEST, validateManifest, validateModelPaths } from './local-core';
 import type { LocalModelManifest } from './local-core';
 import { STANDARD_MODEL_MANIFEST } from './standard-model';
@@ -22,17 +23,23 @@ async function sha256(data: ArrayBuffer): Promise<string> {
 	return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', data)), n => n.toString(16).padStart(2, '0')).join('');
 }
 
+export function validateCustomManifest(value: unknown): LocalModelManifest {
+	const manifest = validateManifest(value);
+	if (manifest.pipeline !== 'inpainting' && manifest.pipeline !== 'text-to-image') throw new Error('自定义清单必须声明 pipeline: inpainting 或 text-to-image');
+	validateModelPaths(manifest.files.map(file => file.path));
+	if (manifest.baseUrl) httpUrl(manifest.baseUrl);
+	return manifest;
+}
+
 export async function resolveRemoteModel(preset: string, link: string, mirror: string, signal?: AbortSignal): Promise<LocalModelManifest> {
 	if (preset === 'inpainting') return DEFAULT_MODEL_MANIFEST;
 	if (preset === 'standard') return STANDARD_MODEL_MANIFEST;
+	if (preset === 'flux') return FLUX_MODEL_MANIFEST;
 	const url = httpUrl(link);
 	if (url.pathname.endsWith('.json')) {
 		const response = await fetch(url, { signal });
 		if (!response.ok) throw new Error(`模型清单获取失败: ${response.status}`);
-		const manifest = validateManifest(await response.json());
-		if (!['inpainting', 'text-to-image'].includes(manifest.pipeline || '')) throw new Error('自定义清单必须声明 pipeline: inpainting 或 text-to-image');
-		validateModelPaths(manifest.files.map(file => file.path));
-		if (manifest.baseUrl) httpUrl(manifest.baseUrl);
+		const manifest = validateCustomManifest(await response.json());
 		return { ...manifest, id: `custom-${(await sha256(new TextEncoder().encode(JSON.stringify(manifest)).buffer)).slice(0, 20)}` };
 	}
 	const parts = url.pathname.split('/').filter(Boolean);

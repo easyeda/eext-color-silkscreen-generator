@@ -1,3 +1,5 @@
+import { FLUX_MODEL_MANIFEST, validateFluxManifest } from './flux-model';
+
 export type LocalBackend = 'auto' | 'webgpu' | 'wasm';
 
 export interface ModelFile {
@@ -14,9 +16,9 @@ export interface LocalModelManifest {
 	revision: string;
 	license: string;
 	resolution: 512;
-	dtype: 'fp32';
+	dtype: 'fp32' | 'fp16';
 	baseUrl?: string;
-	pipeline?: 'inpainting' | 'text-to-image';
+	pipeline?: 'inpainting' | 'text-to-image' | 'flux';
 	files: ModelFile[];
 }
 
@@ -118,7 +120,7 @@ export const REQUIRED_MODEL_PATHS = MODEL_FILES.map(file => file.path);
 
 export function validateManifest(value: unknown): LocalModelManifest {
 	const manifest = value as LocalModelManifest;
-	if (!manifest || manifest.schemaVersion !== 1 || !manifest.id || !manifest.repository || !manifest.revision) {
+	if (!manifest || manifest.schemaVersion !== 1 || typeof manifest.id !== 'string' || !manifest.id || !manifest.repository || !manifest.revision) {
 		throw new Error('模型 manifest 缺少必需字段');
 	}
 	if (manifest.resolution !== 512 || !Array.isArray(manifest.files) || manifest.files.length === 0) {
@@ -129,7 +131,10 @@ export function validateManifest(value: unknown): LocalModelManifest {
 			throw new Error(`模型文件声明无效: ${file.path || '(unknown)'}`);
 		}
 	}
-	if (manifest.dtype !== 'fp32') throw new Error('当前仅支持 FP32 模型');
+	if (manifest.pipeline === 'flux' || manifest.id === FLUX_MODEL_MANIFEST.id || manifest.repository === FLUX_MODEL_MANIFEST.repository) {
+		return validateFluxManifest(manifest);
+	}
+	if (manifest.dtype !== 'fp32') throw new Error('Stable Diffusion 仅支持 FP32 模型');
 	return manifest;
 }
 
