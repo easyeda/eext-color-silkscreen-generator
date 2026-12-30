@@ -83,8 +83,8 @@ function placeCustomPad(paths, local, box) {
   return error(transformed) < error(paths) ? transformed : paths;
 }
 
-export async function readBoardFeatures(eda, layers, pins) {
-  const top = layers.TOP, multi = layers.MULTI ?? 12;
+export async function readBoardFeatures(eda, layers, pins, targetLayer = layers.TOP) {
+  const multi = layers.MULTI ?? 12;
   const [freePads, vias, cutouts] = await Promise.all([
     eda.pcb_PrimitivePad?.getAll() ?? [],
     eda.pcb_PrimitiveVia?.getAll() ?? [],
@@ -105,9 +105,9 @@ export async function readBoardFeatures(eda, layers, pins) {
     const key = [id, x, y, layer].join('/');
     if (seen.has(key)) continue;
     seen.add(key);
-    // A bottom footprint can still have a through pad and a plated drill.
-    if (layer === multi || (layer === top && (parentLayer == null || parentLayer === top))) {
-      const special = pad.getState_SpecialPad?.()?.find(([a,b]) => a === top || b === top);
+    // Through pads and drills reach both faces, even on an opposite-side footprint.
+    if (layer === multi || (layer === targetLayer && (parentLayer == null || parentLayer === targetLayer))) {
+      const special = pad.getState_SpecialPad?.()?.find(([a,b]) => a === targetLayer || b === targetLayer);
       const shape = special?.[2] ?? pad.getState_Pad?.();
       if (shape?.[0] === 'POLYGON') {
         const box = await eda.pcb_Primitive.getPrimitivesBBox([pad]);
@@ -128,7 +128,7 @@ export async function readBoardFeatures(eda, layers, pins) {
     }
   }
   for (const via of vias) {
-    if (via.getState_ViaType?.() === 1) continue; // blind vias lack a top-layer span in this API
+    if (via.getState_ViaType?.() === 1) continue; // blind vias lack a layer span in this API
     add('via', via.getState_PrimitiveId(), shapePoints(['ROUND', via.getState_HoleDiameter()],
       place(via.getState_X(), via.getState_Y(), 0)));
   }

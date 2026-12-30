@@ -14,13 +14,14 @@
 /iframe/local-core.mjs
 /iframe/local-worker.bundle.txt
 /iframe/app.mjs
+/iframe/keepout-editor.mjs
 /iframe/flux.mjs
 /iframe/pcb-geometry.mjs
+/iframe/silkscreen.mjs
 /iframe/settings.mjs
 /iframe/cloud-image.mjs
 /iframe/circuit-art.mjs
 /iframe/regions.mjs
-/tests/
 /.editorconfig
 /.gitattributes
 /.gitignore

@@ -31,7 +31,7 @@ export async function openGenerator(): Promise<void> {
 
 export function about(): void {
 	eda.sys_Dialog.showInformationMessage(
-		`AI 彩色丝印生成器 v${extensionConfig.version}\n顶层丝印仅避让顶层器件。支持在浏览器中运行 SD 1.5 和 FLUX.2，也可调用云端模型。`,
+		`AI 彩色丝印生成器 v${extensionConfig.version}\n支持顶层或底层彩色丝印，按所选板面避让器件。可在浏览器中运行 SD 1.5 和 FLUX.2，也可调用云端模型。`,
 		'关于',
 	);
 }

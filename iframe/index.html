@@ -10,15 +10,19 @@
 		<header class="topbar">
 			<div><h1>AI 彩色丝印</h1><p id="status">正在读取 PCB…</p></div>
 			<div class="actions">
+				<label class="side-picker">生成层<select id="silkscreenSide">
+					<option value="top">顶层</option>
+					<option value="bottom">底层</option>
+				</select></label>
 				<button id="scanBtn">刷新板面</button>
-				<button id="generateBtn" class="primary">生成</button>
+				<button id="generateBtn" class="primary" disabled>生成</button>
 				<button id="cancelBtn" disabled>取消</button>
-				<button id="applyBtn" disabled>应用到 PCB</button>
-				<button id="undoApplyBtn" disabled>撤销写回</button>
+				<button id="applyBtn" disabled>应用到顶层</button>
+				<button id="undoApplyBtn" disabled>撤销顶层写回</button>
 			</div>
 		</header>
 		<main>
-			<aside class="panel settings">
+			<aside class="panel settings" id="generatorSettings">
 				<label>图案样式<select id="artworkStyle"><option value="ai">AI 主题图案</option><option value="rainbow-circuit">彩虹电路（几何生成）</option></select></label>
 				<section id="circuitSettings" hidden>
 					<p class="hint">暖白底、彩色细线、45° 转折和圆环端点。按 SVG 器件 BBOX 绕行，无需下载模型。装饰走线不代表电气连接。</p>
@@ -26,7 +30,7 @@
 					<label>目标走线数量<input id="circuitDensity" type="number" min="40" max="220" /></label>
 					<label>线宽<input id="circuitLineWidth" type="number" min="0.7" max="4" step="0.1" /></label>
 					<label>器件留白间距<input id="circuitClearance" type="number" min="0" max="20" step="1" /></label>
-					<p class="hint">尺寸以板宽 1000 的 SVG 单位计。白底会一同写回，写回时避开焊盘、孔槽和顶层器件。</p>
+					<p class="hint">尺寸以板宽 1000 的 SVG 单位计。白底会一同写回，写回时避开焊盘、孔槽和同面器件。</p>
 				</section>
 				<div id="engineSelector" class="segmented"><button id="localEngineBtn" class="active">本地 ONNX</button><button id="cloudEngineBtn">云端模型</button></div>
 				<section id="localSettings">
@@ -44,7 +48,7 @@
 						<p class="hint">选择完整的 SD 1.5 Diffusers ONNX 或 FLUX.2 Klein 4B 丝印模型目录。</p>
 					</div>
 					<div id="fluxSettings" hidden>
-						<p class="hint">根据板框、焊盘、孔槽和顶层器件位置构图。支持中文提示，固定 4 步。</p>
+						<p class="hint">根据板框、焊盘、孔槽和同面器件位置构图。支持中文提示，固定 4 步。</p>
 						<p class="hint">模型占用约 14 GB 浏览器缓存。生成时请预留足够内存。</p>
 					</div>
 					<label id="localBackendLabel">运行后端<select id="localBackend"><option value="auto">自动：WebGPU → WASM</option><option value="webgpu">WebGPU</option><option value="wasm">WASM / CPU</option></select><span class="hint">CPU 生成较慢。SD 在 CPU 上最多运行 8 步。</span></label>
@@ -52,7 +56,7 @@
 					<div class="row" id="diffusionSettings"><label>步数<input id="localSteps" type="number" min="1" max="30" /></label><label>引导强度<input id="localGuidance" type="number" min="1" max="15" step="0.5" /></label></div>
 					<div id="avoidKeepoutsLabel">
 						<label class="check"><input id="avoidKeepouts" type="checkbox" checked /> 按 PCB 布局生成</label>
-						<p class="hint">根据板框、焊盘、孔槽和顶层器件位置构图。关闭后仍会裁去板外区域、焊盘和孔槽。</p>
+						<p class="hint">根据板框、焊盘、孔槽和同面器件位置构图。关闭后仍会裁去板外区域、焊盘、孔槽和手动避让区。</p>
 					</div>
 					<progress id="modelProgress" value="0" max="1"></progress><p id="modelStatus" class="hint">正在检查模型缓存…</p>
 				</section>
@@ -86,13 +90,47 @@
 				<button id="saveConfigBtn">保存配置</button>
 				<p class="hint">本地生成时 PCB 数据留在本机。云端模式会将生成所需的信息发送至配置的 API。</p>
 				<h2>预览</h2>
-				<label class="check"><input id="showComponents" type="checkbox" checked /> 顶层器件位置</label>
-				<label class="check"><input id="showKeepouts" type="checkbox" checked /> 焊盘、孔槽与器件禁绘区</label>
+				<label class="check"><input id="showComponents" type="checkbox" checked /> 同面器件位置</label>
+				<label class="check"><input id="showKeepouts" type="checkbox" checked /> 焊盘、孔槽与避让区</label>
 				<label class="check"><input id="showOriginal" type="checkbox" /> 裁剪前图案</label>
 				<label id="rasterViewLabel" class="check"><select id="rasterView"><option value="processed">制造裁剪图</option><option value="raw">原始模型图</option></select></label>
 				<label class="check"><input id="showConflicts" type="checkbox" checked /> 冲突提示</label>
 			</aside>
+			<aside id="keepoutPanel" class="panel settings" hidden>
+				<h2 id="keepoutTitle">编辑避让区</h2>
+				<p>拖动边线或角点调整尺寸，拖动区域内部移动。点击「添加」后框选新区域。按住 Shift 拖动画布，滚轮缩放。</p>
+				<div class="region-legend"><span>器件</span><span>手动</span><span>焊盘与孔槽</span></div>
+				<label>当前区域<select id="keepoutSelect"></select></label>
+				<div id="keepoutFields" hidden>
+					<p class="hint">相对预览板框左上角，单位为 mm</p>
+					<div class="row">
+						<label>距左 X<input type="number" id="keepoutX" step="0.01" /></label>
+						<label>距上 Y<input type="number" id="keepoutY" step="0.01" /></label>
+					</div>
+					<div class="row">
+						<label>宽度<input type="number" id="keepoutWidth" min="0.01" step="0.01" /></label>
+						<label>高度<input type="number" id="keepoutHeight" min="0.01" step="0.01" /></label>
+					</div>
+				</div>
+				<button id="restoreKeepoutBtn">恢复此区</button>
+				<p id="keepoutHelp"></p>
+				<hr />
+				<p>修改仅影响当前面的丝印留白。焊盘、过孔和槽始终避让。生成后修改可直接更新裁剪，重新生成可调整构图。</p>
+				<button id="resetKeepoutsBtn">恢复本面默认避让区</button>
+				<button id="cancelKeepoutsBtn">取消本次编辑</button>
+			</aside>
 			<section class="stage-wrap">
+				<div id="keepoutToolbar" hidden>
+					<button id="editKeepoutsBtn" aria-pressed="false">编辑避让区</button>
+					<button id="drawKeepoutBtn" aria-pressed="false" title="添加避让区，在板面上拖动绘制矩形"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M8 2v12M2 8h12" /></svg>添加</button>
+					<button id="removeKeepoutBtn" class="danger" disabled title="删除选中的避让区 (Delete)"><svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16"><path d="M2 4h12M6 4V2h4v2M4 4l.7 10h6.6L12 4M7 7v4m2-4v4" /></svg>删除</button>
+					<span id="keepoutSummary"></span>
+					<div id="keepoutTools" hidden>
+						<button id="undoKeepoutBtn" title="撤销上一步编辑 (Ctrl+Z)">撤销</button>
+						<button id="redoKeepoutBtn" title="重做 (Ctrl+Shift+Z)">重做</button>
+					</div>
+					<button id="fitBtn" title="缩放至完整板框">适应板面</button>
+				</div>
 				<div id="stage" tabindex="0" aria-label="PCB SVG 预览"></div>
 				<div id="emptyState">读取 PCB 后即可生成。也可加载内置演示板检查界面。<button id="demoBtn">加载演示板</button></div>
 			</section>

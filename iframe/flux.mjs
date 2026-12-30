@@ -15,6 +15,13 @@ export function fluxMask({ mask, mapping }) {
   return { width, height, mask: cropped };
 }
 
+// Always start from the unmasked image so changing keepouts can restore pixels.
+export function applyFluxMask(rawRgba, mask) {
+  const rgba = rawRgba.slice();
+  for (let i = 0; i < mask.length; i++) rgba[i * 4 + 3] &= mask[i];
+  return rgba;
+}
+
 export function fluxRaster(result, output, manifest) {
   const image = document.createElement('canvas');
   image.width = result.width;
@@ -30,9 +37,7 @@ export function fluxRaster(result, output, manifest) {
   const rawDataUrl = canvas.toDataURL();
   const pixels = ctx.getImageData(0, 0, SIZE, SIZE);
   const rawRgba = pixels.data.slice();
-  // Preserve the full palette and dark backgrounds. Only the board mask
-  // controls transparency, including when the drawing covers a component.
-  for (let i = 0; i < mask.length; i++) pixels.data[i * 4 + 3] &= mask[i];
+  pixels.data.set(applyFluxMask(rawRgba, mask));
   ctx.putImageData(pixels, 0, 0);
   return {
     kind: 'raster', title: 'FLUX.2 Klein 4B', rawDataUrl, rawRgba, mask, mapping,

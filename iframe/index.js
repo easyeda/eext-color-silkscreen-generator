@@ -2,6 +2,7 @@
 (() => {
   // iframe/settings.mjs
   var SETTINGS_DEFAULTS = {
+    silkscreenSide: "top",
     artworkStyle: "ai",
     circuitSeed: "12345",
     circuitDensity: "140",
@@ -38,6 +39,7 @@
   }
   function loadExtraSettings(saved, $2) {
     const values = { ...SETTINGS_DEFAULTS, ...saved };
+    if (values.silkscreenSide !== "bottom") values.silkscreenSide = "top";
     if (!saved.mirrorPreset && saved.modelMirror) values.mirrorPreset = saved.modelMirror.replace(/\/+$/, "") === "https://huggingface.co" ? "huggingface" : saved.modelMirror.replace(/\/+$/, "") === "https://hf-mirror.com" ? "hf-mirror" : "custom";
     for (const key of Object.keys(SETTINGS_DEFAULTS)) $2(key).value = values[key];
     if (saved.customMirrorAddress) $2("modelMirror").value = saved.customMirrorAddress;
@@ -86,6 +88,11 @@
     if (!cropped.some(Boolean)) throw new Error("\u677F\u5185\u6CA1\u6709\u53EF\u7ED8\u5236\u533A\u57DF");
     return { width, height, mask: cropped };
   }
+  function applyFluxMask(rawRgba, mask) {
+    const rgba = rawRgba.slice();
+    for (let i = 0; i < mask.length; i++) rgba[i * 4 + 3] &= mask[i];
+    return rgba;
+  }
   function fluxRaster(result, output, manifest) {
     const image = document.createElement("canvas");
     image.width = result.width;
@@ -101,7 +108,7 @@
     const rawDataUrl = canvas.toDataURL();
     const pixels = ctx.getImageData(0, 0, SIZE, SIZE);
     const rawRgba = pixels.data.slice();
-    for (let i = 0; i < mask.length; i++) pixels.data[i * 4 + 3] &= mask[i];
+    pixels.data.set(applyFluxMask(rawRgba, mask));
     ctx.putImageData(pixels, 0, 0);
     return {
       kind: "raster",
@@ -119,40 +126,6 @@
       processing: { focus: result.focus, fullColor: true },
       model: { id: manifest.id, revision: manifest.revision, source: "flux" }
     };
-  }
-
-  // iframe/cloud-image.mjs
-  function imageRequest(config, prompt) {
-    if (!config.imageApiUrl || !config.imageModel || !config.imageApiKey) throw new Error("\u8BF7\u586B\u5199\u56FE\u50CF API URL\u3001\u6A21\u578B\u548C Key");
-    const url = new URL(config.imageApiUrl);
-    if (!["https:", "http:"].includes(url.protocol)) throw new Error("\u56FE\u50CF API \u5FC5\u987B\u4E3A HTTP(S) \u5730\u5740");
-    return { url: url.href, body: { model: config.imageModel, prompt, n: 1, size: config.imageSize } };
-  }
-  function imageResultUrl(data) {
-    const item = data?.data?.[0];
-    if (typeof item?.b64_json === "string" && item.b64_json) return `data:image/png;base64,${item.b64_json}`;
-    if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) return item.url;
-    throw new Error("\u56FE\u50CF\u63A5\u53E3\u672A\u8FD4\u56DE data[0].b64_json \u6216\u6709\u6548\u56FE\u7247 URL");
-  }
-  async function requestCloudImage(config, prompt, signal) {
-    const request = imageRequest(config, prompt);
-    const response = await fetch(request.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.imageApiKey}` }, body: JSON.stringify(request.body), signal });
-    if (!response.ok) throw new Error(`\u56FE\u50CF API \u8BF7\u6C42\u5931\u8D25 (${response.status})`);
-    const url = imageResultUrl(await response.json());
-    const image = await fetch(url, { signal });
-    if (!image.ok) throw new Error(`\u4E0B\u8F7D\u751F\u6210\u56FE\u7247\u5931\u8D25 (${image.status})`);
-    const bitmap = await createImageBitmap(await image.blob());
-    try {
-      if (signal.aborted) throw signal.reason;
-      const canvas = document.createElement("canvas");
-      canvas.width = canvas.height = 512;
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      const side = Math.min(bitmap.width, bitmap.height);
-      ctx.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 512, 512);
-      return { rgba: ctx.getImageData(0, 0, 512, 512).data, rawDataUrl: canvas.toDataURL("image/png") };
-    } finally {
-      bitmap.close();
-    }
   }
 
   // iframe/regions.mjs
@@ -187,13 +160,519 @@
     const localBounds = pointsBounds(local), span = Math.max(localBounds.maxX - localBounds.minX, localBounds.maxY - localBounds.minY);
     if (span < 1) return { ...fullBox, rotation: angle };
     const margin = Math.max(8, Math.min(40, span * (category === "connector" ? 0.1 : 0.06)));
-    const corners = [
+    const corners3 = [
       { x: localBounds.minX - margin, y: localBounds.minY - margin },
       { x: localBounds.maxX + margin, y: localBounds.minY - margin },
       { x: localBounds.maxX + margin, y: localBounds.maxY + margin },
       { x: localBounds.minX - margin, y: localBounds.maxY + margin }
     ].map((p) => ({ x: origin.x + p.x * c - p.y * s, y: origin.y + p.x * s + p.y * c }));
-    return { ...fullBox, ...pointsBounds(corners), points: corners, rotation: angle };
+    return { ...fullBox, ...pointsBounds(corners3), points: corners3, rotation: angle };
+  }
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+  function fitRegion(region, { minX, minY, maxX, maxY }) {
+    const result = { ...region, minX, minY, maxX, maxY };
+    if (region.points?.length) {
+      const map = (value, from, to, start, end) => {
+        if (from === start && to === end) return value;
+        if (from === to) return (start + end) / 2;
+        return start + (value - from) / (to - from) * (end - start);
+      };
+      result.points = region.points.map((p) => ({
+        ...p,
+        x: map(p.x, region.minX, region.maxX, minX, maxX),
+        y: map(p.y, region.minY, region.maxY, minY, maxY)
+      }));
+    }
+    return result;
+  }
+  function dragRegion(region, handle, dx, dy, viewBox, minSize = 1) {
+    function axis(low, high, delta, limit, start, end) {
+      if (!delta) return [low, high];
+      if (handle === "move") {
+        const shift = clamp(delta, Math.min(0, -low), Math.max(0, limit - high));
+        return [low + shift, high + shift];
+      }
+      const size = Math.min(high - low, Math.max(0, minSize));
+      const moved = (edge) => clamp(edge + delta, Math.min(0, edge), Math.max(limit, edge));
+      if (handle.includes(start)) return [Math.min(moved(low), high - size), high];
+      if (handle.includes(end)) return [low, Math.max(moved(high), low + size)];
+      return [low, high];
+    }
+    const [minX, maxX] = axis(region.minX, region.maxX, dx, viewBox.width, "w", "e");
+    const [minY, maxY] = axis(region.minY, region.maxY, dy, viewBox.height, "n", "s");
+    return fitRegion(region, { minX, minY, maxX, maxY });
+  }
+  function drawRegion(start, end, { width, height }) {
+    return {
+      minX: clamp(Math.min(start.x, end.x), 0, width),
+      minY: clamp(Math.min(start.y, end.y), 0, height),
+      maxX: clamp(Math.max(start.x, end.x), 0, width),
+      maxY: clamp(Math.max(start.y, end.y), 0, height)
+    };
+  }
+  var corners = ["nw", "ne", "se", "sw"];
+  function dragOutline(region, handle, dx, dy, viewBox, minSize = 1) {
+    if (handle === "move" || region.points?.length !== 4) {
+      return dragRegion(region, handle, dx, dy, viewBox, minSize);
+    }
+    const [a, b, , d] = region.points;
+    const u = { x: b.x - a.x, y: b.y - a.y };
+    const v = { x: d.x - a.x, y: d.y - a.y };
+    const det = u.x * v.y - u.y * v.x;
+    if (Math.abs(det) < 1e-10) return fitRegion(region, region);
+    const corner = region.points[corners.indexOf(handle)];
+    if (corner) {
+      dx = clamp(dx, Math.min(0, -corner.x), Math.max(0, viewBox.width - corner.x));
+      dy = clamp(dy, Math.min(0, -corner.y), Math.max(0, viewBox.height - corner.y));
+    }
+    function travel(point, x, y) {
+      const fraction = (p, delta, limit) => delta > 0 ? (limit - p) / delta : delta < 0 ? -p / delta : 1;
+      return Math.max(0, Math.min(1, fraction(point.x, x, viewBox.width), fraction(point.y, y, viewBox.height)));
+    }
+    function shift(axis, amount, start, end) {
+      const side = handle.includes(start) ? start : handle.includes(end) ? end : "";
+      if (!side) return { side, x: 0, y: 0 };
+      const shrink = clamp(1 - minSize / Math.hypot(axis.x, axis.y), 0, 1);
+      const scale = side === start ? Math.min(shrink, amount) : Math.max(-shrink, amount);
+      const x = axis.x * scale, y = axis.y * scale;
+      let t2 = 1;
+      region.points.forEach((point, i) => {
+        if (point !== corner && corners[i].includes(side)) t2 = Math.min(t2, travel(point, x, y));
+      });
+      return { side, x: t2 * x, y: t2 * y };
+    }
+    const horizontal = shift(u, (dx * v.y - dy * v.x) / det, "w", "e");
+    const vertical = shift(v, (u.x * dy - u.y * dx) / det, "n", "s");
+    const t = corner ? travel(corner, horizontal.x + vertical.x, horizontal.y + vertical.y) : 1;
+    const points = region.points.map((point, i) => {
+      const next = { ...point };
+      for (const delta of [horizontal, vertical]) {
+        if (!delta.side || !corners[i].includes(delta.side)) continue;
+        next.x += t * delta.x;
+        next.y += t * delta.y;
+      }
+      next.x = clamp(next.x, Math.min(0, point.x), Math.max(viewBox.width, point.x));
+      next.y = clamp(next.y, Math.min(0, point.y), Math.max(viewBox.height, point.y));
+      return next;
+    });
+    return { ...region, points, ...pointsBounds(points) };
+  }
+
+  // iframe/silkscreen.mjs
+  var LEGACY_KEY = "easyedaColor.result.v1";
+  function getLayer(name) {
+    const value = globalThis.EPCB_LayerId?.[name];
+    if (value === void 0) throw new Error(`EasyEDA \u672A\u63D0\u4F9B EPCB_LayerId.${name}\uFF0C\u8BF7\u5347\u7EA7\u4E13\u4E1A\u7248\u5BA2\u6237\u7AEF`);
+    return value;
+  }
+  function sideName(side) {
+    return side === "bottom" ? "\u5E95\u5C42" : "\u9876\u5C42";
+  }
+  function silkLayer(side) {
+    return getLayer(side === "bottom" ? "BOTTOM_SILKSCREEN" : "TOP_SILKSCREEN");
+  }
+  function easyEdaImagePlacement(sourceBounds) {
+    return { x: sourceBounds.minX, y: sourceBounds.maxY, width: sourceBounds.maxX - sourceBounds.minX, height: sourceBounds.maxY - sourceBounds.minY };
+  }
+  async function currentPcbId() {
+    return (await globalThis.eda?.dmt_Pcb?.getCurrentPcbInfo?.())?.uuid;
+  }
+  async function checkBoard(scene) {
+    if (scene.pcbId !== await currentPcbId()) throw new Error("\u5F53\u524D PCB \u5DF2\u5207\u6362\uFF0C\u8BF7\u5237\u65B0\u677F\u9762");
+  }
+  function resultKey(scene) {
+    return `easyedaColor.result.v2.${scene.pcbId || "current"}.${scene.side}`;
+  }
+  async function appliedResult(scene) {
+    const keys = [resultKey(scene)];
+    if (scene.side === "top") keys.push(LEGACY_KEY);
+    for (const key of keys) {
+      const saved = globalThis.eda?.sys_Storage?.getExtensionUserConfig(key);
+      const record = typeof saved === "string" ? JSON.parse(saved) : saved;
+      if (!record?.primitiveId) continue;
+      const object = await eda.pcb_PrimitiveObject.get(record.primitiveId);
+      if (!object || object.getState_Layer() !== silkLayer(scene.side)) continue;
+      if (record.filename && object.getState_FileName() !== record.filename) continue;
+      return { ...record, key };
+    }
+  }
+  async function removeResult(record, removeKey) {
+    if (await eda.pcb_PrimitiveObject.delete(record.primitiveId) === false) throw new Error("\u672A\u80FD\u5220\u9664\u539F\u4E1D\u5370\u5BF9\u8C61");
+    if (removeKey) await eda.sys_Storage.deleteExtensionUserConfig(record.key);
+    if (record.artworkCacheId) await globalThis.EdaLocalOnnx?.deleteArtworkImages(record.artworkCacheId);
+  }
+  async function writeSilkscreen(scene, data, metadata, raster) {
+    await checkBoard(scene);
+    const previous = await appliedResult(scene);
+    const key = resultKey(scene);
+    const filename = `ai-color-silkscreen-${scene.side}-${Date.now()}.png`;
+    const { x, y, width, height } = easyEdaImagePlacement(scene.sourceBounds);
+    const layer = silkLayer(scene.side);
+    const artworkCacheId = raster ? crypto.randomUUID() : void 0;
+    let primitiveId;
+    try {
+      if (raster) await globalThis.EdaLocalOnnx.saveArtworkImages(artworkCacheId, raster.rawDataUrl, raster.processedDataUrl);
+      const object = await eda.pcb_PrimitiveObject.create(layer, x, y, data, width, height, 0, scene.side === "bottom", filename, true);
+      if (!object) throw new Error("EasyEDA \u672A\u521B\u5EFA PrimitiveObject");
+      primitiveId = object.getState_PrimitiveId();
+      const record = { ...metadata, primitiveId, filename, artworkCacheId };
+      if (raster) record.artwork = { ...record.artwork, cacheId: artworkCacheId };
+      if (await eda.sys_Storage.setExtensionUserConfig(key, record) === false) throw new Error("\u65E0\u6CD5\u4FDD\u5B58\u5199\u56DE\u8BB0\u5F55");
+    } catch (error) {
+      if (primitiveId) await eda.pcb_PrimitiveObject.delete(primitiveId);
+      if (artworkCacheId) await globalThis.EdaLocalOnnx?.deleteArtworkImages(artworkCacheId);
+      throw error;
+    }
+    if (previous) {
+      try {
+        await removeResult(previous, previous.key !== key);
+      } catch (error) {
+        return { filename, warning: `\u539F\u8BB0\u5F55\u672A\u5B8C\u5168\u6E05\u7406\uFF0C${error.message}` };
+      }
+    }
+    return { filename };
+  }
+  async function undoSilkscreen(scene) {
+    await checkBoard(scene);
+    const previous = await appliedResult(scene);
+    if (!previous) return false;
+    await removeResult(previous, true);
+    return true;
+  }
+
+  // iframe/keepout-editor.mjs
+  var corners2 = ["nw", "ne", "se", "sw"];
+  var edges = ["n", "e", "s", "w"];
+  var coords = (region) => regionPoints(region).map((p) => p.x + "," + p.y).join(" ");
+  var distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  var sameBounds = (a, b) => ["minX", "minY", "maxX", "maxY"].every((k) => Math.abs(a[k] - b[k]) < 1e-7);
+  var nameOf = (r) => r.designator || r.name || r.id;
+  function handleAt(region, point, tolerance) {
+    const points = regionPoints(region);
+    let nearest = "move", best = tolerance;
+    for (let i = 0; i < 4; i++) {
+      const d = distance(points[i], point);
+      if (d < best) {
+        nearest = corners2[i];
+        best = d;
+      }
+    }
+    if (nearest !== "move") return nearest;
+    for (let i = 0; i < 4; i++) {
+      const a = points[i], b = points[(i + 1) % 4], dx = b.x - a.x, dy = b.y - a.y;
+      const t = Math.max(0, Math.min(1, ((point.x - a.x) * dx + (point.y - a.y) * dy) / (dx * dx + dy * dy || 1)));
+      const d = distance(point, { x: a.x + t * dx, y: a.y + t * dy });
+      if (d < best) {
+        nearest = edges[i];
+        best = d;
+      }
+    }
+    return nearest;
+  }
+  function cursorFor(region, handle) {
+    if (handle === "move") return "move";
+    const pts = regionPoints(region), i = corners2.indexOf(handle), j = edges.indexOf(handle);
+    const p = i >= 0 ? pts[i] : pts[j], q = i >= 0 ? pts[(i + 2) % 4] : pts[(j + 1) % 4];
+    const angle = Math.atan2(q.y - p.y, q.x - p.x) + (i < 0 ? Math.PI / 2 : 0);
+    return ["ew", "nwse", "ns", "nesw"][(Math.round(angle * 4 / Math.PI) + 4) % 4] + "-resize";
+  }
+  function bindKeepoutEditor({ $: $2, el: el2, state: state2, render: render2, fit: fit2, update, status: status2 }) {
+    const stage = $2("stage"), select = $2("keepoutSelect");
+    const fields = ["keepoutX", "keepoutY", "keepoutWidth", "keepoutHeight"].map($2);
+    const undo = [], redo = [];
+    let active = false, drawing = false, selected = "", initial, drag, overlay;
+    let hitRegions = /* @__PURE__ */ new Map();
+    const regions = () => state2.scene.keepouts;
+    const defaults = () => state2.scene.originalKeepouts;
+    const current = () => regions().find((r) => r.id === selected);
+    const original = () => defaults().find((r) => r.id === selected);
+    const unitsPerMm = () => state2.scene.transform.sx / 0.0254;
+    const snapshot = () => ({ regions: regions(), selected });
+    function start() {
+      if (!state2.scene || state2.boardBusy || state2.localBusy) return;
+      initial = regions();
+      selected = "";
+      active = true;
+      undo.length = redo.length = 0;
+      $2("keepoutTitle").textContent = sideName(state2.scene.side) + "\u907F\u8BA9\u533A";
+      $2("generatorSettings").hidden = true;
+      $2("keepoutPanel").hidden = false;
+      $2("keepoutTools").hidden = false;
+      $2("keepoutSummary").hidden = true;
+      $2("editKeepoutsBtn").textContent = "\u5B8C\u6210\u7F16\u8F91";
+      $2("editKeepoutsBtn").setAttribute("aria-pressed", "true");
+      stage.classList.add("editing");
+      status2("\u62D6\u52A8\u8F6E\u5ED3\u8C03\u6574\u5C3A\u5BF8\uFF0C\u62D6\u52A8\u5185\u90E8\u79FB\u52A8\uFF0C\u9009\u4E2D\u540E\u53EF\u5220\u9664");
+      render2();
+    }
+    function finish(cancel = false) {
+      if (!active) return;
+      cancelDrag();
+      setDrawing(false);
+      active = false;
+      stage.classList.remove("editing");
+      $2("generatorSettings").hidden = false;
+      $2("keepoutPanel").hidden = true;
+      $2("keepoutTools").hidden = true;
+      $2("keepoutSummary").hidden = false;
+      $2("editKeepoutsBtn").textContent = "\u7F16\u8F91\u907F\u8BA9\u533A";
+      $2("editKeepoutsBtn").setAttribute("aria-pressed", "false");
+      $2("removeKeepoutBtn").disabled = true;
+      if (cancel && initial !== regions()) update(initial);
+      else render2();
+      undo.length = redo.length = 0;
+      initial = void 0;
+      status2(cancel ? "\u5DF2\u53D6\u6D88\u672C\u6B21\u907F\u8BA9\u533A\u7F16\u8F91" : "\u5DF2\u5B8C\u6210\u907F\u8BA9\u533A\u7F16\u8F91");
+    }
+    function setDrawing(value) {
+      drawing = value;
+      stage.classList.toggle("drawing", value);
+      $2("drawKeepoutBtn").setAttribute("aria-pressed", String(value));
+      if (active) paintSelection(current());
+    }
+    function commit(next, id = selected) {
+      undo.push(snapshot());
+      if (undo.length > 50) undo.shift();
+      redo.length = 0;
+      selected = id;
+      update(next);
+    }
+    function travel(from, to) {
+      if (!from.length || drag) return;
+      to.push(snapshot());
+      const target = from.pop();
+      selected = target.selected;
+      update(target.regions);
+    }
+    function replace(region) {
+      if (sameBounds(current(), region)) return syncPanel();
+      commit(regions().map((r) => r.id === selected ? { ...region, manual: true } : r));
+    }
+    function remove() {
+      if (!current()) return;
+      const name = nameOf(current());
+      commit(regions().filter((r) => r.id !== selected), original() ? selected : "");
+      status2(`\u5DF2\u5220\u9664 ${name} \u7684\u907F\u8BA9\u533A\uFF0C\u710A\u76D8\u548C\u5B54\u69FD\u4ECD\u4FDD\u7559\u907F\u8BA9`);
+    }
+    function restore() {
+      const base = original();
+      if (!base) return;
+      const next = regions().filter((r) => r.id !== selected);
+      next.splice(defaults().indexOf(base), 0, base);
+      commit(next);
+    }
+    function syncFields(region) {
+      if (!region) return;
+      const values = [region.minX, region.minY, region.maxX - region.minX, region.maxY - region.minY];
+      fields.forEach((field, i) => {
+        field.value = Number((values[i] / unitsPerMm()).toFixed(3));
+      });
+    }
+    function syncPanel() {
+      const byId = new Map(regions().map((r) => [r.id, r]));
+      const items = [...defaults(), ...regions().filter((r) => r.type === "manual")];
+      select.replaceChildren(new Option("\u9009\u62E9\u533A\u57DF\u6216\u5728\u677F\u9762\u6846\u9009", ""), ...items.map((base2) => {
+        const r = byId.get(base2.id);
+        const suffix = !r ? " \xB7 \u5DF2\u5220\u9664" : r.manual && r.type !== "manual" ? " \xB7 \u5DF2\u8C03\u6574" : "";
+        return new Option(nameOf(base2) + suffix, base2.id);
+      }));
+      select.value = selected;
+      const region = current(), base = original();
+      $2("keepoutFields").hidden = !region;
+      $2("removeKeepoutBtn").disabled = !region;
+      $2("restoreKeepoutBtn").hidden = !base;
+      $2("restoreKeepoutBtn").disabled = region === base;
+      $2("undoKeepoutBtn").disabled = !undo.length;
+      $2("redoKeepoutBtn").disabled = !redo.length;
+      $2("resetKeepoutsBtn").disabled = regions().length === defaults().length && !regions().some((r) => r.manual);
+      $2("keepoutHelp").textContent = selected && !region ? "\u6B64\u533A\u5DF2\u5220\u9664\uFF0C\u70B9\u51FB\u300C\u6062\u590D\u6B64\u533A\u300D\u53EF\u91CD\u65B0\u907F\u8BA9\u3002" : "\u624B\u52A8\u65B0\u589E\u6216\u8C03\u6574\u7684\u533A\u57DF\u5728\u666E\u901A\u751F\u56FE\u548C\u4E91\u7AEF\u56FE\u50CF\u6A21\u5F0F\u4E0B\u4E5F\u4F1A\u88AB\u88C1\u53BB\u3002";
+      syncFields(region);
+    }
+    function paintSelection(region, ghost = false) {
+      overlay?.replaceChildren();
+      if (!overlay || !region || drawing && !ghost) return;
+      overlay.append(el2("polygon", { points: coords(region), class: ghost ? "region-ghost" : "region-outline" }));
+      if (ghost) return;
+      const size = 9 / overlay.getScreenCTM().a;
+      const points = regionPoints(region);
+      const grip = (x, y, handle) => overlay.append(el2("rect", {
+        x: x - size / 2,
+        y: y - size / 2,
+        width: size,
+        height: size,
+        rx: size * 0.15,
+        class: "region-grip",
+        "data-handle": handle,
+        cursor: cursorFor(region, handle)
+      }));
+      points.forEach((p, i) => {
+        const q = points[(i + 1) % 4];
+        grip(p.x, p.y, corners2[i]);
+        if (distance(p, q) > 3 * size) grip((p.x + q.x) / 2, (p.y + q.y) / 2, edges[i]);
+      });
+    }
+    function renderOverlay(svg) {
+      const count = regions().filter((r) => r.manual).length;
+      $2("keepoutSummary").textContent = `${regions().length} \u4E2A\u907F\u8BA9\u533A${count ? " \xB7 \u624B\u52A8 " + count + " \u4E2A" : ""}`;
+      hitRegions = /* @__PURE__ */ new Map();
+      if (!active && !$2("showKeepouts").checked) return;
+      const hits = el2("g", { "data-layer": "region-hits" });
+      for (const r of regions()) {
+        hitRegions.set(r.id, r);
+        hits.append(el2("polygon", { points: coords(r), class: "region-hit", "data-hit": r.id }));
+      }
+      overlay = el2("g", { "data-layer": "region-editor" });
+      svg.append(hits, overlay);
+      if (!active) return;
+      syncPanel();
+      paintSelection(current());
+    }
+    function choose(id) {
+      selected = id;
+      setDrawing(false);
+      syncPanel();
+    }
+    function position(event) {
+      return new DOMPoint(event.clientX, event.clientY).matrixTransform(overlay.getScreenCTM().inverse());
+    }
+    function pointerDown(e) {
+      if (e.shiftKey || e.button !== 0 || state2.boardBusy || state2.localBusy) return false;
+      if (drag) return true;
+      const hit = drawing ? null : hitRegions.get(e.target.dataset.hit);
+      if (!active && !hit) return false;
+      const grip = e.target.dataset.handle;
+      if (!active) start();
+      const origin = position(e);
+      const id = drawing ? "" : grip ? selected : hit?.id || "";
+      const handle = grip || hit && handleAt(hit, origin, 6 / overlay.getScreenCTM().a);
+      if (!drawing) choose(id);
+      drag = { pointer: e.pointerId, start: origin, region: id ? current() : null, handle: handle || "move" };
+      stage.focus({ preventScroll: true });
+      stage.setPointerCapture(e.pointerId);
+      return true;
+    }
+    function pointerMove(e) {
+      if (!drag) {
+        const hit = hitRegions.get(e.target.dataset.hit);
+        if (hit) e.target.style.cursor = e.shiftKey ? "grab" : cursorFor(hit, handleAt(hit, position(e), 6 / overlay.getScreenCTM().a));
+        return;
+      }
+      if (drag?.pointer !== e.pointerId) return;
+      const end = position(e), { region, start: start2, handle } = drag;
+      const { viewBox } = state2.scene;
+      drag.preview = region ? dragOutline(region, handle, end.x - start2.x, end.y - start2.y, viewBox, unitsPerMm() * 0.01) : drawRegion(start2, end, viewBox);
+      paintSelection(drag.preview, true);
+      syncFields(drag.preview);
+    }
+    function cancelDrag() {
+      if (!drag) return;
+      const { pointer } = drag;
+      drag = null;
+      if (stage.hasPointerCapture(pointer)) stage.releasePointerCapture(pointer);
+      paintSelection(current());
+      syncFields(current());
+    }
+    function pointerUp(e) {
+      if (drag?.pointer !== e.pointerId) return;
+      pointerMove(e);
+      const { preview, region } = drag;
+      cancelDrag();
+      if (region) return replace(preview);
+      const minimum = Math.max(3 / overlay.getScreenCTM().a, unitsPerMm() * 0.01);
+      if (preview.maxX - preview.minX < minimum || preview.maxY - preview.minY < minimum) return;
+      let n = 1;
+      while (regions().some((r) => r.id === "manual-" + n) || defaults().some((r) => r.id === "manual-" + n)) n++;
+      const id = "manual-" + n;
+      setDrawing(false);
+      commit([...regions(), { ...preview, id, type: "manual", name: "\u77E9\u5F62 " + n, manual: true }], id);
+    }
+    fields.forEach((input, i) => {
+      input.onkeydown = (e) => {
+        if (e.key === "Enter") input.blur();
+      };
+      input.onchange = () => {
+        const r = current(), value = input.valueAsNumber * unitsPerMm();
+        if (!r || !Number.isFinite(value) || i >= 2 && value <= 0) return syncFields(r);
+        const dx = i === 0 ? value - r.minX : i === 2 ? value - (r.maxX - r.minX) : 0;
+        const dy = i === 1 ? value - r.minY : i === 3 ? value - (r.maxY - r.minY) : 0;
+        replace(dragRegion(r, ["move", "move", "e", "s"][i], dx, dy, state2.scene.viewBox, unitsPerMm() * 0.01));
+      };
+    });
+    document.addEventListener("keydown", (e) => {
+      if (!active || e.target.matches("input,select,textarea")) return;
+      if (e.key === "Escape") {
+        if (drag) cancelDrag();
+        else choose("");
+      } else if (drag) return;
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") e.shiftKey ? travel(redo, undo) : travel(undo, redo);
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") travel(redo, undo);
+      else if (e.key === "Delete") remove();
+      else return;
+      e.preventDefault();
+    });
+    select.onchange = () => choose(select.value);
+    $2("editKeepoutsBtn").onclick = () => active ? finish() : start();
+    $2("cancelKeepoutsBtn").onclick = () => finish(true);
+    $2("drawKeepoutBtn").onclick = () => {
+      if (!active) start();
+      if (drawing) setDrawing(false);
+      else {
+        choose("");
+        setDrawing(true);
+      }
+      status2(drawing ? "\u5728\u677F\u9762\u4E0A\u62D6\u51FA\u77E9\u5F62\u907F\u8BA9\u533A\uFF0C\u6309 Esc \u53D6\u6D88" : "\u62D6\u52A8\u8F6E\u5ED3\u8C03\u6574\u5C3A\u5BF8\uFF0C\u62D6\u52A8\u5185\u90E8\u79FB\u52A8");
+    };
+    $2("undoKeepoutBtn").onclick = () => travel(undo, redo);
+    $2("redoKeepoutBtn").onclick = () => travel(redo, undo);
+    $2("removeKeepoutBtn").onclick = remove;
+    $2("restoreKeepoutBtn").onclick = restore;
+    $2("resetKeepoutsBtn").onclick = () => commit(defaults(), "");
+    $2("fitBtn").onclick = fit2;
+    stage.addEventListener("pointermove", pointerMove);
+    stage.addEventListener("pointerup", pointerUp);
+    stage.addEventListener("pointercancel", cancelDrag);
+    stage.addEventListener("lostpointercapture", cancelDrag);
+    return { get active() {
+      return active;
+    }, get dragging() {
+      return Boolean(drag);
+    }, pointerDown, renderOverlay, finish };
+  }
+
+  // iframe/cloud-image.mjs
+  function imageRequest(config, prompt) {
+    if (!config.imageApiUrl || !config.imageModel || !config.imageApiKey) throw new Error("\u8BF7\u586B\u5199\u56FE\u50CF API URL\u3001\u6A21\u578B\u548C Key");
+    const url = new URL(config.imageApiUrl);
+    if (!["https:", "http:"].includes(url.protocol)) throw new Error("\u56FE\u50CF API \u5FC5\u987B\u4E3A HTTP(S) \u5730\u5740");
+    return { url: url.href, body: { model: config.imageModel, prompt, n: 1, size: config.imageSize } };
+  }
+  function imageResultUrl(data) {
+    const item = data?.data?.[0];
+    if (typeof item?.b64_json === "string" && item.b64_json) return `data:image/png;base64,${item.b64_json}`;
+    if (typeof item?.url === "string" && /^https?:\/\//i.test(item.url)) return item.url;
+    throw new Error("\u56FE\u50CF\u63A5\u53E3\u672A\u8FD4\u56DE data[0].b64_json \u6216\u6709\u6548\u56FE\u7247 URL");
+  }
+  async function requestCloudImage(config, prompt, signal) {
+    const request = imageRequest(config, prompt);
+    const response = await fetch(request.url, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.imageApiKey}` }, body: JSON.stringify(request.body), signal });
+    if (!response.ok) throw new Error(`\u56FE\u50CF API \u8BF7\u6C42\u5931\u8D25 (${response.status})`);
+    const url = imageResultUrl(await response.json());
+    const image = await fetch(url, { signal });
+    if (!image.ok) throw new Error(`\u4E0B\u8F7D\u751F\u6210\u56FE\u7247\u5931\u8D25 (${image.status})`);
+    const bitmap = await createImageBitmap(await image.blob());
+    try {
+      if (signal.aborted) throw signal.reason;
+      const canvas = document.createElement("canvas");
+      canvas.width = canvas.height = 512;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const side = Math.min(bitmap.width, bitmap.height);
+      ctx.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 512, 512);
+      return { rgba: ctx.getImageData(0, 0, 512, 512).data, rawDataUrl: canvas.toDataURL("image/png") };
+    } finally {
+      bitmap.close();
+    }
   }
 
   // iframe/circuit-art.mjs
@@ -387,8 +866,8 @@
         const poly = path === source && polygon.discretize ? polygon : globalThis.eda?.pcb_MathPolygon?.createPolygon?.(path);
         if (poly?.discretize) points = await poly.discretize({ tolerance: 0.25 });
         else if (path.every((n) => Number.isFinite(n) || n === "L")) {
-          const coords = path.filter(Number.isFinite);
-          for (let i = 0; i + 1 < coords.length; i += 2) points.push({ x: coords[i], y: coords[i + 1] });
+          const coords2 = path.filter(Number.isFinite);
+          for (let i = 0; i + 1 < coords2.length; i += 2) points.push({ x: coords2[i], y: coords2[i + 1] });
         }
       }
       if (points.length < 3) throw new Error("\u65E0\u6CD5\u8BC6\u522B\u677F\u6846\u6216\u6316\u69FD\u8F6E\u5ED3");
@@ -413,8 +892,8 @@
     };
     return error(transformed) < error(paths) ? transformed : paths;
   }
-  async function readBoardFeatures(eda2, layers, pins) {
-    const top = layers.TOP, multi = layers.MULTI ?? 12;
+  async function readBoardFeatures(eda2, layers, pins, targetLayer = layers.TOP) {
+    const multi = layers.MULTI ?? 12;
     const [freePads, vias, cutouts] = await Promise.all([
       eda2.pcb_PrimitivePad?.getAll() ?? [],
       eda2.pcb_PrimitiveVia?.getAll() ?? [],
@@ -435,8 +914,8 @@
       const key = [id, x, y, layer].join("/");
       if (seen.has(key)) continue;
       seen.add(key);
-      if (layer === multi || layer === top && (parentLayer == null || parentLayer === top)) {
-        const special = pad.getState_SpecialPad?.()?.find(([a, b]) => a === top || b === top);
+      if (layer === multi || layer === targetLayer && (parentLayer == null || parentLayer === targetLayer)) {
+        const special = pad.getState_SpecialPad?.()?.find(([a, b]) => a === targetLayer || b === targetLayer);
         const shape = special?.[2] ?? pad.getState_Pad?.();
         if (shape?.[0] === "POLYGON") {
           const box = await eda2.pcb_Primitive.getPrimitivesBBox([pad]);
@@ -475,7 +954,6 @@
   // iframe/app.mjs
   var SVG_NS = "http://www.w3.org/2000/svg";
   var CONFIG_KEY = "easyedaColor.config.v1";
-  var RESULT_KEY = "easyedaColor.result.v1";
   var DEFAULT_CONFIG = Object.freeze({
     ...SETTINGS_DEFAULTS,
     engine: "local",
@@ -574,44 +1052,51 @@
   }
   function normalizeScene(raw) {
     const b = raw.boardBounds;
+    const side = raw.side ?? "top";
+    const flipX = side === "bottom";
     const width = Math.max(1, b.maxX - b.minX);
     const height = Math.max(1, b.maxY - b.minY);
     const viewWidth = 1e3;
     const viewHeight = 1e3 * height / width;
     const sx = viewWidth / width;
     const sy = sx;
-    const point = (x, y) => ({ x: (x - b.minX) * sx, y: (b.maxY - y) * sy });
+    const point = (x, y) => ({ x: (flipX ? b.maxX - x : x - b.minX) * sx, y: (b.maxY - y) * sy });
     const box = (o) => {
+      if (flipX && o.rotation != null) o = { ...o, rotation: (360 - o.rotation) % 360 };
       if (o.points?.length) {
         const points = o.points.map((p) => point(p.x, p.y));
-        return { ...o, ...pointsBounds(points), points, rotation: o.rotation };
+        return { ...o, ...pointsBounds(points), points };
       }
       const p1 = point(o.minX, o.minY);
       const p2 = point(o.maxX, o.maxY);
       return { ...o, minX: Math.min(p1.x, p2.x), minY: Math.min(p1.y, p2.y), maxX: Math.max(p1.x, p2.x), maxY: Math.max(p1.y, p2.y) };
     };
-    const segments = (raw.outlineSegments || []).map((s) => ({ ...s, a: point(s.a.x, s.a.y), b: point(s.b.x, s.b.y), angle: s.angle === void 0 ? void 0 : -s.angle, radius: s.radius ? s.radius * sx : void 0 }));
+    const segments = (raw.outlineSegments || []).map((s) => ({ ...s, a: point(s.a.x, s.a.y), b: point(s.b.x, s.b.y), angle: flipX || s.angle === void 0 ? s.angle : -s.angle, radius: s.radius ? s.radius * sx : void 0 }));
     const components = (raw.components || []).map(box);
     const keepouts = (raw.keepouts || raw.components || []).map(box);
     const features = (raw.features || []).map(box);
-    const manufacturingKeepouts = [...features, ...keepouts];
-    return {
+    return withKeepouts({
       version: 1,
+      side,
+      pcbId: raw.pcbId,
       units: "normalized-svg",
       viewBox: { width: viewWidth, height: viewHeight },
       boardBounds: { minX: 0, minY: 0, maxX: viewWidth, maxY: viewHeight },
       sourceBounds: b,
       boardPath: stitchOutline(segments, viewWidth, viewHeight),
       components,
-      keepouts,
+      originalKeepouts: keepouts,
       features,
-      manufacturingKeepouts,
-      anchors: findAnchors(manufacturingKeepouts, viewWidth, viewHeight),
-      transform: { sx, sy, originX: b.minX, originY: b.maxY, flipY: true }
-    };
+      transform: { sx, sy, originX: flipX ? b.maxX : b.minX, originY: b.maxY, flipX, flipY: true }
+    }, keepouts);
   }
-  function easyEdaImagePlacement(sourceBounds) {
-    return { x: sourceBounds.minX, y: sourceBounds.maxY, width: sourceBounds.maxX - sourceBounds.minX, height: sourceBounds.maxY - sourceBounds.minY };
+  function withKeepouts(scene, keepouts) {
+    const manufacturingKeepouts = [...scene.features, ...keepouts];
+    const anchors = findAnchors(manufacturingKeepouts, scene.viewBox.width, scene.viewBox.height);
+    return { ...scene, keepouts, manufacturingKeepouts, anchors };
+  }
+  function maskRegions(scene, avoidKeepouts = true) {
+    return avoidKeepouts ? scene.manufacturingKeepouts : [...scene.features, ...scene.keepouts.filter((k) => k.manual)];
   }
   function rgbaPixelsToMask(pixels, pixelCount) {
     if (pixels.length !== pixelCount * 4) throw new Error("Canvas RGBA \u6570\u636E\u957F\u5EA6\u4E0D\u5339\u914D");
@@ -666,12 +1151,12 @@
     if (![x, y, width, height, rotation, rawRadius].every(Number.isFinite) || width <= 0 || height <= 0) return { segments: [], bounds: void 0 };
     const radius = Math.max(0, Math.min(rawRadius, width / 2, height / 2)), angle = rotation * Math.PI / 180, c = Math.cos(angle), s = Math.sin(angle);
     const point = (dx, dy) => ({ x: x + dx * c - dy * s, y: y + dx * s + dy * c });
-    const corners = [point(0, 0), point(width, 0), point(width, -height), point(0, -height)];
-    if (radius === 0) return { segments: closedPointSegments(corners), bounds: pointsBounds(corners) };
+    const corners3 = [point(0, 0), point(width, 0), point(width, -height), point(0, -height)];
+    if (radius === 0) return { segments: closedPointSegments(corners3), bounds: pointsBounds(corners3) };
     const points = [point(radius, 0), point(width - radius, 0), point(width, -radius), point(width, -height + radius), point(width - radius, -height), point(radius, -height), point(0, -height + radius), point(0, -radius)];
     const segments = [];
     for (let index = 0; index < points.length; index++) segments.push({ kind: index % 2 ? "arc" : "line", a: points[index], b: points[(index + 1) % points.length], angle: index % 2 ? -90 : void 0, radius: index % 2 ? radius : void 0 });
-    return { segments, bounds: pointsBounds(corners) };
+    return { segments, bounds: pointsBounds(corners3) };
   }
   function segmentCommand(s, reverse) {
     const end = reverse ? s.a : s.b;
@@ -692,11 +1177,6 @@
     ];
     return candidates.map((a) => ({ ...a, clearance: keepouts.reduce((m, b) => Math.min(m, Math.hypot(a.x - (b.minX + b.maxX) / 2, a.y - (b.minY + b.maxY) / 2)), Infinity) })).sort((a, b) => b.clearance - a.clearance).slice(0, 3);
   }
-  function getLayer(name) {
-    const value = globalThis.EPCB_LayerId?.[name];
-    if (value === void 0) throw new Error(`EasyEDA \u672A\u63D0\u4F9B EPCB_LayerId.${name}\uFF0C\u8BF7\u5347\u7EA7\u4E13\u4E1A\u7248\u5BA2\u6237\u7AEF`);
-    return value;
-  }
   function componentCategory(designator, name) {
     const s = `${designator} ${name}`.toUpperCase();
     if (/USB|TYPE.?C|CONN|J\d/.test(s)) return "connector";
@@ -712,8 +1192,10 @@
     const margin = Math.max(8, Math.min(40, Math.max(width, height) * 0.06));
     return inflateBox(pinBox, margin);
   }
-  async function readEasyEdaScene() {
+  async function readEasyEdaScene(side = "top") {
     if (!globalThis.eda) throw new Error("\u4EC5\u80FD\u5728 EasyEDA Pro \u6269\u5C55 iframe \u4E2D\u8BFB\u53D6 PCB");
+    const targetLayer = getLayer(side === "bottom" ? "BOTTOM" : "TOP");
+    const pcbId = await currentPcbId();
     const outlineLayer = getLayer("BOARD_OUTLINE");
     const [lines, arcs, polylines] = await Promise.all([
       eda.pcb_PrimitiveLine.getAll(void 0, outlineLayer),
@@ -738,15 +1220,14 @@
     }
     const exactPolylineBounds = polylineOutlines.map((o) => o.bounds).filter(Boolean);
     let boardBounds = !lines.length && !arcs.length && exactPolylineBounds.length ? { minX: Math.min(...exactPolylineBounds.map((b) => b.minX)), minY: Math.min(...exactPolylineBounds.map((b) => b.minY)), maxX: Math.max(...exactPolylineBounds.map((b) => b.maxX)), maxY: Math.max(...exactPolylineBounds.map((b) => b.maxY)) } : outlineBox;
-    const topLayer = getLayer("TOP");
     const components = await eda.pcb_PrimitiveComponent.getAll();
-    const topBoxes = [], fallbackBoxes = [], boardPins = [];
+    const sideBoxes = [], fallbackBoxes = [], boardPins = [];
     for (const comp of components) {
-      const parentLayer = comp.getState_Layer(), onTop = parentLayer === topLayer;
+      const parentLayer = comp.getState_Layer(), onSide = parentLayer === targetLayer;
       const id = comp.getState_PrimitiveId();
       const pins = await (comp.getAllPins?.() ?? eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id)) || [];
       for (const pad of pins) boardPins.push({ pad, parentLayer });
-      if (boardBounds && !onTop) continue;
+      if (boardBounds && !onSide) continue;
       const designator = String(comp.getState_Designator?.() || "");
       const name = String(comp.getState_Name?.() || comp.getState_Component?.()?.name || "");
       const category = componentCategory(designator, name);
@@ -756,9 +1237,9 @@
       const base = chooseComponentBox(b, pinBox, category), pinPoints = (pins || []).map((p) => ({ x: Number(p.getState_X?.()), y: Number(p.getState_Y?.()) })).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
       const region = componentRegion(base, pinPoints, category, { x: Number(comp.getState_X?.()), y: Number(comp.getState_Y?.()) }, Number(comp.getState_Rotation?.()) || 0);
       if (!boardBounds) fallbackBoxes.push(region);
-      if (onTop) topBoxes.push({ ...region, id, designator, name, category, type: "component" });
+      if (onSide) sideBoxes.push({ ...region, id, designator, name, category, type: "component" });
     }
-    const features = await readBoardFeatures(eda, globalThis.EPCB_LayerId, boardPins);
+    const features = await readBoardFeatures(eda, globalThis.EPCB_LayerId, boardPins, targetLayer);
     if (!boardBounds) {
       const all = [...fallbackBoxes, ...features];
       if (!all.length) throw new Error("\u5F53\u524D PCB \u6CA1\u6709\u53EF\u8BC6\u522B\u7684\u677F\u6846\u6216\u5668\u4EF6");
@@ -775,10 +1256,10 @@
       })
     ];
     polylineOutlines.forEach((outline2) => outlineSegments.push(...outline2.segments));
-    return normalizeScene({ boardBounds, outlineSegments, components: topBoxes, features });
+    return normalizeScene({ side, pcbId, boardBounds, outlineSegments, components: sideBoxes, features });
   }
-  function demoScene() {
-    const raw = { boardBounds: { minX: 0, minY: 0, maxX: 1600, maxY: 900 }, outlineSegments: [
+  function demoScene(side = "top") {
+    const raw = { side, boardBounds: { minX: 0, minY: 0, maxX: 1600, maxY: 900 }, outlineSegments: [
       { kind: "line", a: { x: 0, y: 80 }, b: { x: 80, y: 0 } },
       { kind: "line", a: { x: 80, y: 0 }, b: { x: 1520, y: 0 } },
       { kind: "line", a: { x: 1520, y: 0 }, b: { x: 1600, y: 80 } },
@@ -792,14 +1273,18 @@
       { id: "J1", designator: "J1", name: "USB-C", category: "connector", type: "component", minX: 0, minY: 330, maxX: 230, maxY: 570 },
       { id: "D1", designator: "D1", name: "RGB LED", category: "led", type: "component", minX: 1260, minY: 160, maxX: 1400, maxY: 300 },
       { id: "SW1", designator: "SW1", name: "BOOT", category: "button", type: "component", minX: 1240, minY: 650, maxX: 1440, maxY: 810 }
-    ], keepouts: [] };
-    raw.keepouts = raw.components;
+    ] };
+    if (side === "bottom") raw.components = [
+      { id: "U2", designator: "U2", name: "Flash", category: "ic", type: "component", minX: 310, minY: 410, maxX: 530, maxY: 610 },
+      { id: "J2", designator: "J2", name: "Connector", category: "connector", type: "component", minX: 1080, minY: 100, maxX: 1330, maxY: 230 }
+    ];
     raw.features = [{ id: "H1", type: "hole", minX: 90, minY: 80, maxX: 190, maxY: 180 }, { id: "H2", type: "hole", minX: 1410, minY: 720, maxX: 1510, maxY: 820 }];
     return normalizeScene(raw);
   }
   function compactScene(scene) {
     return {
       version: 1,
+      side: scene.side,
       coordinateSystem: `0 0 ${scene.viewBox.width} ${scene.viewBox.height}`,
       boardPath: scene.boardPath,
       keepouts: scene.keepouts.map(({ id, type, designator, name, category, minX, minY, maxX, maxY, points, rotation }) => ({ id, type, designator, name, category, minX: fmt(minX), minY: fmt(minY), maxX: fmt(maxX), maxY: fmt(maxY), rotation, points: points?.map((p) => ({ x: fmt(p.x), y: fmt(p.y) })) })),
@@ -810,7 +1295,7 @@
     const repairText = repair ? `
 \u8FD9\u662F\u552F\u4E00\u4E00\u6B21\u4FEE\u590D\u3002\u51B2\u7A81\u6E05\u5355\uFF1A${JSON.stringify(repair)}\u3002\u79FB\u52A8\u6216\u91CD\u7ED8\u8FD9\u4E9B\u8DEF\u5F84\uFF0C\u4FDD\u6301\u4E3B\u4F53\u8FA8\u8BC6\u5EA6\u3002` : "";
     return `\u4F60\u662F PCB \u5F69\u8272\u4E1D\u5370\u8BBE\u8BA1\u5E08\u3002\u6839\u636E\u56FE\u7247\u548C\u7CBE\u786E JSON \u53EA\u8FD4\u56DE\u7B26\u5408 schema \u7684 ArtworkSpec\u3002\u4E3B\u9898\uFF1A${theme}
-\u5750\u6807\u5FC5\u987B\u5904\u4E8E viewBox\u3002\u5EFA\u7ACB\u4E09\u5C42\u5C42\u7EA7\uFF1A1 \u4E2A\u6E05\u6670\u4E3B\u4F53 hero\u30011\u20133 \u4E2A\u5BBD\u95ED\u5408 flow\u30013\u20138 \u4E2A\u5927\u5C0F\u4E0D\u540C\u4E14\u4E0D\u89C4\u5219\u5206\u5E03\u7684 accent\u3002\u4E3B\u4F53\u5FC5\u987B\u662F\u53EF\u8FA8\u8BC6\u7684\u95ED\u5408\u586B\u5145\u8F6E\u5ED3\uFF1B\u6D41\u7EBF\u662F\u5BBD\u95ED\u5408\u8272\u5E26\uFF0C\u4E0D\u80FD\u9760\u7EC6 stroke\uFF1B\u4E0D\u8981\u91CD\u590D\u7F51\u683C\u3002\u4EFB\u4F55\u56FE\u6848\u4E0D\u5F97\u7A7F\u8FC7\u7EA2\u8272\u5668\u4EF6\u7981\u533A\u6216\u677F\u5916\u3002\u710A\u76D8\u548C\u8FC7\u5B54\u4E0D\u51FA\u73B0\u5728\u573A\u666F SVG \u4E2D\uFF0C\u6700\u7EC8\u7531\u672C\u5730\u5236\u9020\u8499\u7248\u5F3A\u5236\u88C1\u526A\u3002\u4F18\u5148\u4F7F\u7528 JSON \u4E2D clearance \u6700\u5927\u7684 anchors\u3002\u6240\u6709 d \u53EA\u80FD\u7528\u7EDD\u5BF9 M/L/C/Q/A/Z \u5E76\u4EE5 Z \u95ED\u5408\u3002stroke \u4E0D\u7528\u65F6\u5199 none\u3002Few-shot: \u8760\u9CBC\u4E3B\u4F53\u53EF\u7528\u201CM 250 350 C 330 260 430 260 500 350 C 430 330 390 410 375 470 C 350 420 330 350 250 350 Z\u201D\uFF1B\u6D41\u7EBF\u53EF\u7528\u201CM 80 650 C 300 520 650 560 900 430 L 900 470 C 650 610 300 570 80 690 Z\u201D\u3002\u53CD\u4F8B\uFF1A\u7A7F\u8FC7\u5668\u4EF6\u3001\u7B49\u8DDD\u5706\u70B9\u9635\u5217\u3001\u5F00\u653E\u4E3B\u4F53\u8F6E\u5ED3\u3002${repairText}
+` + (scene.side === "bottom" ? "\u573A\u666F\u5750\u6807\u5DF2\u7ECF\u662F\u4ECE\u677F\u5E95\u770B\u7684\u65B9\u5411\uFF0C\u8BF7\u76F4\u63A5\u6309\u56FE\u6784\u56FE\uFF0C\u65E0\u9700\u955C\u50CF\u3002" : "") + `\u5750\u6807\u5FC5\u987B\u5904\u4E8E viewBox\u3002\u5EFA\u7ACB\u4E09\u5C42\u5C42\u7EA7\uFF1A1 \u4E2A\u6E05\u6670\u4E3B\u4F53 hero\u30011\u20133 \u4E2A\u5BBD\u95ED\u5408 flow\u30013\u20138 \u4E2A\u5927\u5C0F\u4E0D\u540C\u4E14\u4E0D\u89C4\u5219\u5206\u5E03\u7684 accent\u3002\u4E3B\u4F53\u5FC5\u987B\u662F\u53EF\u8FA8\u8BC6\u7684\u95ED\u5408\u586B\u5145\u8F6E\u5ED3\uFF1B\u6D41\u7EBF\u662F\u5BBD\u95ED\u5408\u8272\u5E26\uFF0C\u4E0D\u80FD\u9760\u7EC6 stroke\uFF1B\u4E0D\u8981\u91CD\u590D\u7F51\u683C\u3002\u4EFB\u4F55\u56FE\u6848\u4E0D\u5F97\u7A7F\u8FC7\u7EA2\u8272\u5668\u4EF6\u7981\u533A\u6216\u677F\u5916\u3002\u710A\u76D8\u548C\u8FC7\u5B54\u4E0D\u51FA\u73B0\u5728\u573A\u666F SVG \u4E2D\uFF0C\u6700\u7EC8\u7531\u672C\u5730\u5236\u9020\u8499\u7248\u5F3A\u5236\u88C1\u526A\u3002\u4F18\u5148\u4F7F\u7528 JSON \u4E2D clearance \u6700\u5927\u7684 anchors\u3002\u6240\u6709 d \u53EA\u80FD\u7528\u7EDD\u5BF9 M/L/C/Q/A/Z \u5E76\u4EE5 Z \u95ED\u5408\u3002stroke \u4E0D\u7528\u65F6\u5199 none\u3002Few-shot: \u8760\u9CBC\u4E3B\u4F53\u53EF\u7528\u201CM 250 350 C 330 260 430 260 500 350 C 430 330 390 410 375 470 C 350 420 330 350 250 350 Z\u201D\uFF1B\u6D41\u7EBF\u53EF\u7528\u201CM 80 650 C 300 520 650 560 900 430 L 900 470 C 650 610 300 570 80 690 Z\u201D\u3002\u53CD\u4F8B\uFF1A\u7A7F\u8FC7\u5668\u4EF6\u3001\u7B49\u8DDD\u5706\u70B9\u9635\u5217\u3001\u5F00\u653E\u4E3B\u4F53\u8F6E\u5ED3\u3002${repairText}
 \u7CBE\u786E\u573A\u666F JSON\uFF1A${JSON.stringify(compactScene(scene))}`;
   }
   async function svgToDataUrl(svg, mime = "image/png", maxPixels = 1400) {
@@ -903,9 +1388,9 @@
     const mask = el("mask", { id: "manufacturing-mask", maskUnits: "userSpaceOnUse", x: 0, y: 0, width, height });
     const { edge, gap } = maskSpacing(scene, spec?.model?.source === "flux");
     mask.append(el("path", { d: scene.boardPath, fill: "white", stroke: "black", "stroke-width": edge * 2, "fill-rule": "evenodd" }));
-    const regionElement = (region, attrs = {}) => region.points?.length ? el("polygon", { points: regionPoints(region).map((p) => `${p.x},${p.y}`).join(" "), ...attrs }) : el("rect", { x: region.minX, y: region.minY, width: region.maxX - region.minX, height: region.maxY - region.minY, rx: Math.min(8, (region.maxX - region.minX) / 4), ...attrs });
+    const regionElement = (region, attrs = {}) => region.points?.length ? el("polygon", { points: regionPoints(region).map((p) => `${p.x},${p.y}`).join(" "), ...attrs }) : el("rect", { x: region.minX, y: region.minY, width: region.maxX - region.minX, height: region.maxY - region.minY, rx: region.manual ? 0 : Math.min(8, (region.maxX - region.minX) / 4), ...attrs });
     if (spec?.kind !== "raster" || options2.rasterView !== "raw") {
-      const regions = spec?.kind === "raster" && !spec.avoidKeepouts ? scene.features : scene.manufacturingKeepouts;
+      const regions = maskRegions(scene, spec?.kind !== "raster" || spec.avoidKeepouts);
       regions.forEach((k) => mask.append(regionElement(k, { fill: "black", stroke: "black", "stroke-width": 2 * gap, "stroke-linejoin": "round" })));
     }
     defs.append(mask);
@@ -935,16 +1420,37 @@
     comps.style.display = options2.showComponents === false ? "none" : "";
     svg.append(comps);
     const keeps = el("g", { "data-layer": "keepouts" });
-    scene.manufacturingKeepouts.forEach((k) => keeps.append(regionElement(k, { class: "keepout", "data-type": k.type })));
-    keeps.style.display = options2.showKeepouts === false ? "none" : "";
+    if (options2.showKeepouts !== false) {
+      if (!options2.modelInput) scene.features.forEach((k) => keeps.append(regionElement(k, { class: "keepout", "data-type": k.type })));
+      scene.keepouts.forEach((k) => keeps.append(regionElement(k, {
+        class: k.manual ? "keepout manual" : "keepout",
+        "data-type": k.type,
+        "data-region": k.id,
+        fill: "#ef4444"
+      })));
+    }
     svg.append(keeps);
     return svg;
   }
   function deepCopy(v) {
     return JSON.parse(JSON.stringify(v));
   }
-  var state = { scene: null, spec: null, raster: null, history: [], selected: null, controller: null, localBusy: false, manufacturingMask: null, view: { x: 0, y: 0, w: 1e3, h: 600 }, lastAppliedId: null };
+  var state = {
+    scene: null,
+    spec: null,
+    raster: null,
+    history: [],
+    selected: null,
+    controller: null,
+    localBusy: false,
+    view: { x: 0, y: 0, w: 1e3, h: 600 },
+    demo: false,
+    boardBusy: false,
+    canUndo: false,
+    previews: /* @__PURE__ */ new Map()
+  };
   var $ = (id) => document.getElementById(id);
+  var keepoutEditor;
   async function loadConfig() {
     let saved = {};
     try {
@@ -976,6 +1482,7 @@
     $("status").textContent = text;
   }
   function options() {
+    if (keepoutEditor?.active) return { showComponents: true, showKeepouts: true, rasterView: "processed" };
     return { showOriginal: $("showOriginal").checked, showComponents: $("showComponents").checked, showKeepouts: $("showKeepouts").checked, rasterView: $("rasterView").value };
   }
   function currentArtwork() {
@@ -1000,7 +1507,7 @@
     svg.setAttribute("viewBox", `${state.view.x} ${state.view.y} ${state.view.w} ${state.view.h}`);
     $("stage").replaceChildren(svg);
     $("emptyState").style.display = "none";
-    svg.querySelectorAll(".art-path").forEach((p) => p.addEventListener("click", (e) => {
+    if (!keepoutEditor?.active) svg.querySelectorAll(".art-path").forEach((p) => p.addEventListener("click", (e) => {
       e.stopPropagation();
       selectPath(p.dataset.id);
     }));
@@ -1031,24 +1538,29 @@
         const [x, y] = r.processing.focus;
         lines.push(`\u6784\u56FE\u5EFA\u8BAE\u4F4D\u7F6E \xB7 \u8DDD\u5DE6 ${Math.round(100 * x)}% \xB7 \u8DDD\u4E0A ${Math.round(100 * y)}%`);
       }
-      lines.push("", r.avoidKeepouts ? "\u6309\u677F\u6846\u3001\u710A\u76D8\u3001\u5B54\u69FD\u548C\u9876\u5C42\u5668\u4EF6\u4F4D\u7F6E\u751F\u6210\u3002" : "\u6309\u677F\u6846\u3001\u710A\u76D8\u548C\u5B54\u69FD\u88C1\u526A\u3002");
+      lines.push("", r.avoidKeepouts ? `\u6309\u677F\u6846\u3001\u710A\u76D8\u3001\u5B54\u69FD\u548C${sideName(state.scene.side)}\u5668\u4EF6\u4F4D\u7F6E\u751F\u6210\u3002` : "\u6309\u677F\u6846\u3001\u710A\u76D8\u3001\u5B54\u69FD\u548C\u624B\u52A8\u907F\u8BA9\u533A\u88C1\u526A\u3002");
       $("diagnostics").textContent = lines.join("\n");
     } else {
       $("pathList").replaceChildren();
       $("diagnostics").textContent = "\u5C1A\u672A\u751F\u6210";
     }
     const scene = state.scene, count = (type) => scene.features.filter((f) => f.type === type).length;
-    $("sceneStats").textContent = `\u677F\u9762 ${Math.round(scene.sourceBounds.maxX - scene.sourceBounds.minX)} \xD7 ${Math.round(scene.sourceBounds.maxY - scene.sourceBounds.minY)} mil
-\u9876\u5C42\u5668\u4EF6 ${scene.components.length} \xB7 \u710A\u76D8 ${count("pad")}
+    const view = scene.side === "bottom" ? "\u5E95\u5C42 \xB7 \u4ECE\u677F\u5E95\u770B" : "\u9876\u5C42 \xB7 \u4ECE\u677F\u9876\u770B";
+    $("sceneStats").textContent = `${view}
+\u677F\u9762 ${Math.round(scene.sourceBounds.maxX - scene.sourceBounds.minX)} \xD7 ${Math.round(scene.sourceBounds.maxY - scene.sourceBounds.minY)} mil
+\u5668\u4EF6 ${scene.components.length} \xB7 \u710A\u76D8 ${count("pad")}
 \u94BB\u5B54 ${count("hole")} \xB7 \u8FC7\u5B54 ${count("via")} \xB7 \u69FD ${count("slot")}
 \u951A\u70B9 ${scene.anchors.map((a) => a.name).join("\u3001")}`;
+    keepoutEditor?.renderOverlay(svg);
   }
   function diagnosticText(report) {
     const hit = report.filter((r) => r.hits.length);
-    return hit.length ? `${hit.length} \u6761\u8DEF\u5F84\u4E0E\u539F\u59CB BBOX \u76F8\u4EA4\u3002
-${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`).join("\n")}
+    if (!hit.length) return "\u672A\u68C0\u6D4B\u5230\u907F\u8BA9\u533A\u51B2\u7A81\uFF0C\u5199\u56DE\u65F6\u4ECD\u4F1A\u5E94\u7528\u5236\u9020\u8499\u7248\u3002";
+    const details = hit.map((r) => `${r.id} \xB7 ${r.hits.join(", ")}${r.ratio ? " (" + Math.round(r.ratio * 100) + "%)" : ""}`);
+    return `${hit.length} \u6761\u8DEF\u5F84\u4E0E\u907F\u8BA9\u533A\u76F8\u4EA4\u3002
+${details.join("\n")}
 
-\u6700\u7EC8 PNG \u5DF2\u5F3A\u5236\u5E94\u7528\u5236\u9020\u8499\u7248\u3002` : "\u672A\u68C0\u6D4B\u5230 BBOX \u51B2\u7A81\uFF1B\u6700\u7EC8\u4ECD\u4F1A\u5E94\u7528\u5236\u9020\u8499\u7248\u3002";
+\u5199\u56DE\u65F6\u5C06\u88C1\u53BB\u76F8\u4EA4\u90E8\u5206\u3002`;
   }
   function renderPathList(report) {
     $("pathList").replaceChildren(...state.spec.paths.map((p) => {
@@ -1092,21 +1604,70 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       if (state.history.length > 20) state.history.shift();
     }
   }
-  async function scan(useDemo = false) {
+  function syncBoardControls() {
+    const side = sideName($("silkscreenSide").value);
+    const busy = state.boardBusy || state.localBusy;
+    $("keepoutToolbar").hidden = !state.scene;
+    $("editKeepoutsBtn").disabled = $("drawKeepoutBtn").disabled = busy;
+    $("silkscreenSide").disabled = $("scanBtn").disabled = $("demoBtn").disabled = busy;
+    $("generateBtn").disabled = busy || !state.scene;
+    $("applyBtn").textContent = `\u5E94\u7528\u5230${side}`;
+    $("applyBtn").title = state.demo ? "\u6F14\u793A\u677F\u4EC5\u7528\u4E8E\u9884\u89C8\uFF0C\u8BF7\u5237\u65B0\u677F\u9762\u8BFB\u53D6\u5B9E\u9645 PCB" : `\u5199\u56DE\u5F53\u524D PCB \u7684${side}\u5F69\u8272\u4E1D\u5370`;
+    $("applyBtn").disabled = busy || !currentArtwork() || state.demo;
+    $("undoApplyBtn").textContent = `\u64A4\u9500${side}\u5199\u56DE`;
+    $("undoApplyBtn").disabled = busy || !state.canUndo;
+    $("reprocessBtn").disabled = busy || !state.raster || state.raster.model.source === "flux";
+  }
+  async function boardAction(action) {
+    if (state.boardBusy || state.localBusy) return;
+    keepoutEditor?.finish();
+    state.boardBusy = true;
+    syncBoardControls();
     try {
-      status("\u6B63\u5728\u8BFB\u53D6 PCB\u2026");
-      state.scene = useDemo ? demoScene() : await readEasyEdaScene();
-      state.spec = null;
-      state.raster = null;
-      state.manufacturingMask = createManufacturingMask(state.scene);
-      state.selected = null;
+      await action();
+    } finally {
+      state.boardBusy = false;
+      syncBoardControls();
+    }
+  }
+  function sameLayout(a, b) {
+    return a.pcbId === b.pcbId && a.side === b.side && a.boardPath === b.boardPath && JSON.stringify(a.sourceBounds) === JSON.stringify(b.sourceBounds) && JSON.stringify(a.originalKeepouts) === JSON.stringify(b.originalKeepouts) && JSON.stringify(a.features) === JSON.stringify(b.features);
+  }
+  async function scan(useDemo = false) {
+    const side = $("silkscreenSide").value;
+    const name = sideName(side);
+    if (state.demo !== useDemo) state.previews.clear();
+    else if (state.scene && (currentArtwork() || state.scene.keepouts !== state.scene.originalKeepouts)) {
+      const { scene, spec, raster } = state;
+      state.previews.set(scene.side, { scene, spec, raster });
+    }
+    Object.assign(state, { demo: useDemo, scene: null, spec: null, raster: null, selected: null, history: [], canUndo: false });
+    $("pathEditor").hidden = $("rasterViewLabel").hidden = true;
+    $("stage").replaceChildren();
+    $("pathList").replaceChildren();
+    $("sceneStats").textContent = "\u2014";
+    $("diagnostics").textContent = "\u5C1A\u672A\u751F\u6210";
+    try {
+      status(`\u6B63\u5728\u8BFB\u53D6${name}\u2026`);
+      const scene = useDemo ? demoScene(side) : await readEasyEdaScene(side);
+      state.scene = scene;
+      const saved = state.previews.get(side);
+      state.previews.delete(side);
+      const restored = saved && sameLayout(saved.scene, scene);
+      if (restored) {
+        state.scene = saved.scene;
+        state.spec = saved.spec;
+        state.raster = saved.raster;
+      }
+      if (!useDemo) state.canUndo = Boolean(await appliedResult(scene).catch(() => void 0));
       fit();
-      render();
-      $("generateBtn").disabled = false;
-      status(useDemo ? "\u5DF2\u52A0\u8F7D\u5185\u7F6E\u6F14\u793A\u677F" : "PCB \u573A\u666F\u5DF2\u8BFB\u53D6");
+      const source = useDemo ? "\u6F14\u793A\u677F\uFF08\u4EC5\u9884\u89C8\uFF09" : "PCB";
+      const detail = saved ? restored ? "\uFF0C\u5DF2\u6062\u590D\u9884\u89C8" : "\uFF0C\u5E03\u5C40\u5DF2\u53D8\u5316\uFF0C\u8BF7\u91CD\u65B0\u751F\u6210" : "";
+      status(`\u5DF2\u8BFB\u53D6 ${source} ${name}${detail}`);
     } catch (e) {
+      state.scene = state.spec = state.raster = null;
       status(`\u8BFB\u53D6\u5931\u8D25\uFF1A${e.message}`);
-      if (!useDemo) $("emptyState").style.display = "flex";
+      $("emptyState").style.display = "flex";
     }
   }
   function createManufacturingMask(scene, size = 512, avoidKeepouts = true, flux = false) {
@@ -1130,20 +1691,33 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     ctx.stroke(board);
     ctx.fillStyle = "#000";
     ctx.lineWidth = Math.max(2 * gap, 1 / scale);
-    for (const region of avoidKeepouts ? scene.manufacturingKeepouts : scene.features) {
+    for (const region of maskRegions(scene, avoidKeepouts)) {
       const points = regionPoints(region);
       ctx.beginPath();
       ctx.moveTo(points[0].x, points[0].y);
       for (let i = 1; i < points.length; i++) ctx.lineTo(points[i].x, points[i].y);
       ctx.closePath();
       ctx.fill();
-      if (gap || region.type !== "component") ctx.stroke();
+      if (gap || !region.manual && region.type !== "component") ctx.stroke();
     }
     const mask = rgbaPixelsToMask(ctx.getImageData(0, 0, size, size).data, size * size);
     return { mask, mapping: { offsetX, offsetY, drawWidth, drawHeight, scale } };
   }
+  function updateKeepouts(regions) {
+    const scene = withKeepouts(state.scene, regions);
+    const r = state.raster;
+    if (r) {
+      const flux = r.model.source === "flux";
+      const { mask } = createManufacturingMask(scene, 512, r.avoidKeepouts, flux);
+      const processedDataUrl = flux ? globalThis.EdaLocalOnnx.rgbaToDataUrl(applyFluxMask(r.rawRgba, mask), 512, 512) : globalThis.EdaLocalOnnx.processLocalRaster(r.rawRgba, mask, r.processing);
+      state.raster = { ...r, mask, processedDataUrl };
+    }
+    state.scene = scene;
+    render();
+    status(currentArtwork() ? "\u5DF2\u6309\u65B0\u907F\u8BA9\u533A\u88C1\u526A\uFF0C\u91CD\u65B0\u751F\u6210\u53EF\u8C03\u6574\u6784\u56FE" : "\u5DF2\u66F4\u65B0\u5F53\u524D\u9762\u7684\u907F\u8BA9\u533A");
+  }
   async function sceneImage(withArtwork = false) {
-    const svg = createSvg(state.scene, withArtwork ? state.spec : null, { showComponents: true, showKeepouts: true, transparent: false });
+    const svg = createSvg(state.scene, withArtwork ? state.spec : null, { showComponents: false, showKeepouts: true, modelInput: true });
     if (withArtwork && state.spec) {
       const report = conflictReport(state.spec, state.scene);
       const g = el("g", { "data-layer": "repair-conflicts" });
@@ -1163,7 +1737,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     if (currentArtwork()) pushHistory();
     state.controller = new AbortController();
     const timer = setTimeout(() => state.controller.abort(new DOMException("60 \u79D2\u8D85\u65F6", "TimeoutError")), Math.max(10, config.timeout) * 1e3);
-    $("generateBtn").disabled = true;
     $("cancelBtn").disabled = false;
     status("\u6A21\u578B\u6B63\u5728\u751F\u6210\uFF0C\u4FDD\u7559\u4E0A\u4E00\u7248\u9884\u89C8\u2026");
     try {
@@ -1183,7 +1756,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
         render();
         report = conflictReport(spec, state.scene);
       }
-      $("applyBtn").disabled = false;
       status(`\u751F\u6210\u5B8C\u6210\uFF1A${spec.paths.length} \u6761\u8DEF\u5F84\uFF0C${report.filter((r) => r.hits.length).length} \u6761\u7ECF\u5236\u9020\u8499\u7248\u88C1\u526A`);
     } catch (e) {
       if (e.name === "AbortError" || e.name === "TimeoutError") status("\u751F\u6210\u5DF2\u53D6\u6D88\u6216\u8D85\u65F6\uFF0C\u4E0A\u4E00\u6709\u6548\u7248\u672C\u5DF2\u4FDD\u7559");
@@ -1191,7 +1763,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     } finally {
       clearTimeout(timer);
       state.controller = null;
-      $("generateBtn").disabled = false;
       $("cancelBtn").disabled = true;
     }
   }
@@ -1228,7 +1799,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     state.controller = new AbortController();
     const signal = state.controller.signal;
     const timer = setTimeout(() => state.controller?.abort(new DOMException("\u56FE\u50CF\u751F\u6210\u8D85\u65F6", "TimeoutError")), Math.max(10, config.timeout) * 1e3);
-    $("generateBtn").disabled = true;
     $("cancelBtn").disabled = false;
     status("\u4E91\u7AEF\u56FE\u50CF\u751F\u6210\u4E2D\uFF0C\u4FDD\u7559\u4E0A\u4E00\u7248\u9884\u89C8\u2026");
     try {
@@ -1240,8 +1810,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       state.raster = { kind: "raster", title: "Cloud Image Artwork", ...result, rawRgba: result.rgba, processedDataUrl, mask: output.mask, mapping: output.mapping, avoidKeepouts: false, backend: "cloud", steps: 0, seed: 0, processing: process, model: { id: config.imageModel, revision: "cloud", source: "cloud-image" } };
       state.spec = null;
       state.selected = null;
-      $("reprocessBtn").disabled = false;
-      $("applyBtn").disabled = false;
       render();
       status("\u4E91\u7AEF\u56FE\u50CF\u751F\u6210\u5B8C\u6210");
     } catch (e) {
@@ -1249,7 +1817,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     } finally {
       clearTimeout(timer);
       state.controller = null;
-      $("generateBtn").disabled = false;
       $("cancelBtn").disabled = true;
     }
   }
@@ -1331,7 +1898,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       });
       signal.throwIfAborted();
       const raster = fluxRaster(result, output, config.resolvedManifest);
-      state.manufacturingMask = output;
       $("modelProgress").value = 1;
       $("modelStatus").textContent = "FLUX.2 Klein 4B \xB7 " + result.backend + " \xB7 " + result.steps + " \u6B65";
       return raster;
@@ -1347,7 +1913,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     state.controller.signal.throwIfAborted();
     config.avoidKeepouts = config.avoidKeepouts && globalThis.EdaLocalOnnx.isInpainting(config.resolvedManifest);
     const outputPkg = createManufacturingMask(state.scene, 512, config.avoidKeepouts);
-    state.manufacturingMask = outputPkg;
     const prompt = localPrompt($("themePrompt").value);
     status(prompt.hasUnsupportedChinese ? "\u6B63\u5728\u672C\u5730\u751F\u6210\uFF1B\u672C\u5730\u6A21\u578B\u4E0D\u7406\u89E3\u7684\u4E2D\u6587\u8BCD\u53EF\u80FD\u88AB\u5FFD\u7565\uFF0C\u5EFA\u8BAE\u6539\u7528\u82F1\u6587\u2026" : "\u6B63\u5728\u672C\u5730\u751F\u6210\uFF1BPCB \u6570\u636E\u4E0D\u4F1A\u79BB\u5F00\u8BBE\u5907\u2026");
     const result = await globalThis.EdaLocalOnnx.generateLocal({ prompt: prompt.text, negativePrompt: "text, letters, typography, thin parallel lines, vertical stripes, barcode, hatching, crosshatch, grid, checkerboard, mosaic, tiled pattern, repeating texture, scanlines, glitch, noise, malformed, blurry", seed: config.localSeed, steps: config.localSteps, guidance: config.localGuidance, backend: config.localBackend, avoidKeepouts: config.avoidKeepouts, source: localSource(config), mask: outputPkg.mask, onProgress: (p) => status(progressText(p)) });
@@ -1358,12 +1923,10 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
   async function generateLocalArtwork() {
     if (!state.scene || state.localBusy) return;
     const config = currentConfig(), flux = isFluxPreset(config);
-    $("generateBtn").disabled = true;
     $("cancelBtn").disabled = false;
     state.localBusy = true;
     state.controller = new AbortController();
     if (flux) {
-      $("scanBtn").disabled = $("demoBtn").disabled = true;
       $("localSettings").closest("aside").inert = true;
     }
     try {
@@ -1374,8 +1937,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       state.raster = result;
       state.spec = null;
       state.selected = null;
-      $("reprocessBtn").disabled = flux;
-      $("applyBtn").disabled = false;
       render();
       localStorage.setItem("easyedaColor.recentArtwork.v1", JSON.stringify({ kind: "raster", seed: result.seed, steps: result.steps, backend: result.backend, model: result.model, createdAt: (/* @__PURE__ */ new Date()).toISOString() }));
       status(`\u672C\u5730\u751F\u6210\u5B8C\u6210\uFF1A${result.backend} \xB7 ${result.steps} \u6B65 \xB7 seed ${result.seed}`);
@@ -1383,12 +1944,10 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       status(e.name === "AbortError" ? "\u672C\u5730\u751F\u6210\u5DF2\u53D6\u6D88\uFF0C\u4E0A\u4E00\u4F5C\u54C1\u5DF2\u4FDD\u7559" : `\u672C\u5730\u751F\u6210\u5931\u8D25\uFF1A${e.message}\u3002\u4E0A\u4E00\u4F5C\u54C1\u5DF2\u4FDD\u7559\u3002`);
     } finally {
       if (flux) {
-        $("scanBtn").disabled = $("demoBtn").disabled = false;
         $("localSettings").closest("aside").inert = false;
       }
       state.controller = null;
       state.localBusy = false;
-      $("generateBtn").disabled = false;
       $("cancelBtn").disabled = true;
     }
   }
@@ -1403,7 +1962,6 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
   }
   async function generateCircuit() {
     if (!state.scene) return;
-    $("generateBtn").disabled = true;
     status("\u6B63\u5728\u6309\u5668\u4EF6\u5E03\u5C40\u89C4\u5212\u5F69\u8679\u88C5\u9970\u8D70\u7EBF\u2026");
     await new Promise((resolve) => setTimeout(resolve, 30));
     try {
@@ -1419,14 +1977,10 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       state.spec = spec;
       state.raster = null;
       state.selected = null;
-      $("applyBtn").disabled = false;
-      $("reprocessBtn").disabled = true;
       render();
-      status(`\u5F69\u8679\u7535\u8DEF\u5B8C\u6210\uFF1A${spec.routeCount} \u6761\u88C5\u9970\u8D70\u7EBF \xB7 seed ${spec.seed} \xB7 \u5DF2\u6309 SVG BBOX \u7ED5\u884C`);
+      status(`\u5F69\u8679\u7535\u8DEF\u5B8C\u6210\uFF1A${spec.routeCount} \u6761\u88C5\u9970\u8D70\u7EBF \xB7 seed ${spec.seed} \xB7 \u5DF2\u6309\u907F\u8BA9\u533A\u7ED5\u884C`);
     } catch (e) {
       status(`\u5F69\u8679\u7535\u8DEF\u751F\u6210\u5931\u8D25\uFF1A${e.message}\uFF1B\u4E0A\u4E00\u4F5C\u54C1\u4FDD\u7559`);
-    } finally {
-      $("generateBtn").disabled = false;
     }
   }
   async function generate() {
@@ -1452,48 +2006,46 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     return data;
   }
   async function applyToPcb() {
-    if (!currentArtwork()) return;
+    const { scene, spec, raster } = state;
+    if (!scene || !currentArtwork() || state.demo) return;
+    const name = sideName(scene.side);
     try {
-      status("\u6B63\u5728\u6E32\u67D3\u5E76\u5199\u56DE\u9876\u5C42\u5F69\u8272\u4E1D\u5370\u2026");
-      const data = await renderArtworkPng();
-      const saved = eda.sys_Storage.getExtensionUserConfig(RESULT_KEY);
-      const old = typeof saved === "string" ? JSON.parse(saved) : saved;
-      const b = state.scene.sourceBounds;
-      const placement = easyEdaImagePlacement(b);
-      const filename = `ai-color-silkscreen-${Date.now()}.png`;
-      const obj = await eda.pcb_PrimitiveObject.create(getLayer("TOP_SILKSCREEN"), placement.x, placement.y, data, placement.width, placement.height, 0, false, filename, true);
-      if (!obj) throw new Error("EasyEDA \u672A\u521B\u5EFA PrimitiveObject");
-      const artworkCacheId = state.raster ? crypto.randomUUID() : void 0;
-      if (state.raster) await globalThis.EdaLocalOnnx.saveArtworkImages(artworkCacheId, state.raster.rawDataUrl, state.raster.processedDataUrl);
-      state.lastAppliedId = obj.getState_PrimitiveId();
-      const artwork = state.raster ? { kind: "raster", cacheId: artworkCacheId, seed: state.raster.seed, steps: state.raster.steps, backend: state.raster.backend, processing: state.raster.processing, model: state.raster.model, mapping: state.raster.mapping } : state.spec;
-      const editableSvg = state.spec ? new XMLSerializer().serializeToString(createSvg(state.scene, state.spec, { transparent: true, showComponents: false, showKeepouts: false })) : void 0;
-      await eda.sys_Storage.setExtensionUserConfig(RESULT_KEY, { primitiveId: state.lastAppliedId, filename, type: state.raster ? "raster" : "vector", artworkCacheId, svg: editableSvg, artwork, scene: compactScene(state.scene), parameters: { engine: currentConfig().engine, model: state.raster?.model || currentConfig().model, theme: $("themePrompt").value, createdAt: (/* @__PURE__ */ new Date()).toISOString() } });
-      if (old?.primitiveId) {
-        const own = await eda.pcb_PrimitiveObject.get(old.primitiveId).catch(() => void 0);
-        if (own) await eda.pcb_PrimitiveObject.delete(old.primitiveId);
-      }
-      if (old?.artworkCacheId) await globalThis.EdaLocalOnnx.deleteArtworkImages(old.artworkCacheId);
-      $("undoApplyBtn").disabled = false;
-      status(`\u5DF2\u5199\u56DE\u5E76\u9501\u5B9A\uFF1A${filename}`);
+      status(`\u6B63\u5728\u6E32\u67D3\u5E76\u5199\u56DE${name}\u5F69\u8272\u4E1D\u5370\u2026`);
+      const config = currentConfig();
+      const artwork = raster ? {
+        kind: "raster",
+        seed: raster.seed,
+        steps: raster.steps,
+        backend: raster.backend,
+        processing: raster.processing,
+        model: raster.model,
+        mapping: raster.mapping
+      } : spec;
+      const svg = spec ? new XMLSerializer().serializeToString(createSvg(scene, spec, { transparent: true, showComponents: false, showKeepouts: false })) : void 0;
+      const metadata = {
+        type: raster ? "raster" : "vector",
+        svg,
+        artwork,
+        scene: compactScene(scene),
+        parameters: { engine: config.engine, model: raster?.model || config.model, theme: $("themePrompt").value, createdAt: (/* @__PURE__ */ new Date()).toISOString() }
+      };
+      const result = await writeSilkscreen(scene, await renderArtworkPng(), metadata, raster);
+      state.canUndo = true;
+      status(`\u5DF2\u5199\u56DE\u5E76\u9501\u5B9A${name}\u5F69\u8272\u4E1D\u5370 \xB7 ${result.warning || result.filename}`);
     } catch (e) {
       status(`\u5199\u56DE\u5931\u8D25\uFF1A${e.message}`);
     }
   }
   async function undoApply() {
-    const saved = eda.sys_Storage.getExtensionUserConfig(RESULT_KEY);
-    const own = typeof saved === "string" ? JSON.parse(saved) : saved;
-    if (!own?.primitiveId) {
-      status("\u6CA1\u6709\u672C\u6269\u5C55\u5199\u5165\u7684\u5BF9\u8C61");
-      return;
+    if (!state.scene || state.demo) return;
+    const name = sideName(state.scene.side);
+    try {
+      const removed = await undoSilkscreen(state.scene);
+      state.canUndo = false;
+      status(removed ? `\u5DF2\u64A4\u9500\u672C\u6269\u5C55\u5728${name}\u7684\u5199\u56DE` : `${name}\u6CA1\u6709\u53EF\u64A4\u9500\u7684\u5199\u56DE\u8BB0\u5F55`);
+    } catch (e) {
+      status(`\u64A4\u9500\u5931\u8D25\uFF1A${e.message}`);
     }
-    const exists = await eda.pcb_PrimitiveObject.get(own.primitiveId).catch(() => void 0);
-    if (exists) await eda.pcb_PrimitiveObject.delete(own.primitiveId);
-    if (own.artworkCacheId) await globalThis.EdaLocalOnnx?.deleteArtworkImages(own.artworkCacheId);
-    await eda.sys_Storage.deleteExtensionUserConfig(RESULT_KEY);
-    state.lastAppliedId = null;
-    $("undoApplyBtn").disabled = true;
-    status("\u5DF2\u64A4\u9500\u672C\u6269\u5C55\u6700\u8FD1\u4E00\u6B21\u5199\u56DE\uFF1B\u672A\u89E6\u78B0\u7528\u6237\u539F\u6709\u4E1D\u5370");
   }
   function fit() {
     if (!state.scene) return;
@@ -1512,25 +2064,25 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     let start;
     const stage = $("stage");
     stage.onpointerdown = (e) => {
-      if (e.button !== 0) return;
-      start = { x: e.clientX, y: e.clientY, v: { ...state.view } };
+      if (!state.scene || e.button !== 0 || keepoutEditor.pointerDown(e)) return;
+      const scale = stage.querySelector("svg").getScreenCTM().a;
+      start = { x: e.clientX, y: e.clientY, v: { ...state.view }, scale };
       stage.setPointerCapture(e.pointerId);
       stage.classList.add("dragging");
     };
     stage.onpointermove = (e) => {
       if (!start || !state.scene) return;
-      const r = stage.getBoundingClientRect();
-      state.view.x = start.v.x - (e.clientX - start.x) * start.v.w / r.width;
-      state.view.y = start.v.y - (e.clientY - start.y) * start.v.h / r.height;
+      state.view.x = start.v.x - (e.clientX - start.x) / start.scale;
+      state.view.y = start.v.y - (e.clientY - start.y) / start.scale;
       render();
     };
-    stage.onpointerup = () => {
+    stage.onpointerup = stage.onpointercancel = stage.onlostpointercapture = () => {
       start = null;
       stage.classList.remove("dragging");
     };
     stage.onwheel = (e) => {
       e.preventDefault();
-      zoom(e.deltaY > 0 ? 1.12 : 0.89);
+      if (state.scene && !keepoutEditor.dragging) zoom(e.deltaY > 0 ? 1.12 : 0.89);
     };
   }
   function formatBytes(value) {
@@ -1578,11 +2130,11 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     $("modelStatus").textContent = `${manifest.displayName} \xB7 ${value.complete ? "\u5DF2\u7F13\u5B58" : "\u5DF2\u7F13\u5B58 " + formatBytes(value.cached) + " /"} ${formatBytes(value.total)}`;
   }
   async function transferModel(transfer) {
-    if (state.localBusy) return;
+    if (state.boardBusy || state.localBusy) return;
     state.controller = new AbortController();
     state.localBusy = true;
     $("localSettings").inert = true;
-    $("generateBtn").disabled = true;
+    syncBoardControls();
     $("cancelBtn").disabled = false;
     try {
       await transfer(state.controller.signal);
@@ -1590,7 +2142,7 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       state.controller = null;
       state.localBusy = false;
       $("localSettings").inert = false;
-      $("generateBtn").disabled = false;
+      syncBoardControls();
       $("cancelBtn").disabled = true;
     }
   }
@@ -1650,15 +2202,17 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
     await refreshModelStatus().catch((e) => {
       $("modelStatus").textContent = `\u7F13\u5B58\u68C0\u67E5\u5931\u8D25\uFF1A${e.message}`;
     });
+    keepoutEditor = bindKeepoutEditor({ $, el, state, render, fit, update: updateKeepouts, status });
     bindPan();
     bindSettings();
-    $("scanBtn").onclick = () => scan(false);
-    $("demoBtn").onclick = () => scan(true);
+    $("silkscreenSide").onchange = () => boardAction(() => scan(state.demo));
+    $("scanBtn").onclick = () => boardAction(() => scan(false));
+    $("demoBtn").onclick = () => boardAction(() => scan(true));
     $("saveConfigBtn").onclick = () => saveConfig().catch((e) => status(e.message));
-    $("generateBtn").onclick = generate;
+    $("generateBtn").onclick = () => boardAction(generate);
     $("cancelBtn").onclick = cancelGeneration;
-    $("applyBtn").onclick = applyToPcb;
-    $("undoApplyBtn").onclick = undoApply;
+    $("applyBtn").onclick = () => boardAction(applyToPcb);
+    $("undoApplyBtn").onclick = () => boardAction(undoApply);
     $("localEngineBtn").onclick = () => setEngine("local");
     $("cloudEngineBtn").onclick = () => setEngine("cloud");
     $("downloadModelBtn").onclick = downloadModel;
@@ -1679,13 +2233,7 @@ ${hit.map((r) => `${r.id}: ${r.hits.join(", ")} (${Math.round(r.ratio * 100)}%)`
       state.selected = null;
       render();
     };
-    try {
-      const saved = eda?.sys_Storage?.getExtensionUserConfig(RESULT_KEY);
-      const parsed = typeof saved === "string" ? JSON.parse(saved) : saved;
-      $("undoApplyBtn").disabled = !parsed?.primitiveId;
-    } catch {
-    }
-    await scan(false);
+    await boardAction(() => scan(false));
     try {
       const recent = JSON.parse(localStorage.getItem("easyedaColor.recentArtwork.v1") || "null");
       if (recent) $("diagnostics").textContent += `

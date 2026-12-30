@@ -1,4 +1,5 @@
 export const SETTINGS_DEFAULTS = {
+  silkscreenSide: 'top',
   artworkStyle: 'ai', circuitSeed: '12345', circuitDensity: '140', circuitLineWidth: '1.8', circuitClearance: '4',
   localModelPreset: 'inpainting', customModelUrl: '', mirrorPreset: 'huggingface',
   cloudModelSource: 'llm', imageApiUrl: '', imageModel: '', imageApiKey: '', imageSize: '1024x1024',
@@ -24,6 +25,7 @@ export function settingsVisibility(config) {
 
 export function loadExtraSettings(saved, $) {
   const values = { ...SETTINGS_DEFAULTS, ...saved };
+  if (values.silkscreenSide !== 'bottom') values.silkscreenSide = 'top';
   if (!saved.mirrorPreset && saved.modelMirror) values.mirrorPreset = saved.modelMirror.replace(/\/+$/, '') === 'https://huggingface.co' ? 'huggingface' : saved.modelMirror.replace(/\/+$/, '') === 'https://hf-mirror.com' ? 'hf-mirror' : 'custom';
   for (const key of Object.keys(SETTINGS_DEFAULTS)) $(key).value = values[key];
   if (saved.customMirrorAddress) $('modelMirror').value = saved.customMirrorAddress;
